@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -7,14 +8,21 @@ use tokio::time::interval;
 
 use crate::controller::Controller;
 
+/// Compute the cutoff timestamp for file expiration without panicking on
+/// overflow or clock skew (e.g. system clock near `UNIX_EPOCH`).
+fn compute_cutoff(now: SystemTime, max_age_days: u64) -> Option<SystemTime> {
+    let max_age_secs = max_age_days.saturating_mul(24 * 60 * 60);
+    now.checked_sub(Duration::from_secs(max_age_secs))
+}
+
 /// Clean up converted video files older than the specified age.
 ///
 /// This runs as a background task to prevent accumulation of temporary
-/// converted files during long application sessions. Before each sweep it reads
-/// the controller's `last_play_path` so the file currently being watched is
-/// never deleted out from under the player.
+/// converted files during long application sessions. Before removing any
+/// candidate file, it re-checks the controller's `last_play_path` so a file
+/// that was opened mid-sweep is never deleted out from under the player.
 pub async fn start_cleanup_task(
-    clips_dir: std::path::PathBuf,
+    clips_dir: PathBuf,
     max_age_days: u64,
     controller: Arc<Mutex<Controller>>,
 ) {
@@ -22,18 +30,41 @@ pub async fn start_cleanup_task(
 
     loop {
         interval.tick().await;
-        let protected = {
-            let ctrl = controller.lock().await;
-            ctrl.last_play_path.clone()
-        };
-        cleanup_old_files(&clips_dir, max_age_days, protected.as_deref()).await;
+        cleanup_old_files_with_guard(&clips_dir, max_age_days, || {
+            let controller = Arc::clone(&controller);
+            async move {
+                let ctrl = controller.lock().await;
+                ctrl.last_play_path.clone()
+            }
+        })
+        .await;
     }
 }
 
+#[cfg(test)]
 async fn cleanup_old_files(clips_dir: &Path, max_age_days: u64, protected: Option<&Path>) {
-    let cutoff = SystemTime::now() - Duration::from_secs(max_age_days * 24 * 60 * 60);
+    let protected_owned = protected.map(Path::to_path_buf);
+    cleanup_old_files_with_guard(clips_dir, max_age_days, || {
+        let p = protected_owned.clone();
+        async move { p }
+    })
+    .await;
+}
 
-    let entries = match tokio::fs::read_dir(clips_dir).await {
+async fn cleanup_old_files_with_guard<F, Fut>(
+    clips_dir: &Path,
+    max_age_days: u64,
+    mut get_protected: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<PathBuf>>,
+{
+    let Some(cutoff) = compute_cutoff(SystemTime::now(), max_age_days) else {
+        // Clock skew near UNIX_EPOCH or huge max_age_days: nothing can be older.
+        return;
+    };
+
+    let mut entries = match tokio::fs::read_dir(clips_dir).await {
         Ok(entries) => entries,
         Err(e) => {
             eprintln!("[cleanup] Failed to read clips directory: {}", e);
@@ -41,35 +72,59 @@ async fn cleanup_old_files(clips_dir: &Path, max_age_days: u64, protected: Optio
         }
     };
 
-    let mut entries = entries;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
+    let mut consecutive_errors = 0u32;
+    const MAX_CONSECUTIVE_ERRORS: u32 = 5;
 
-        // Only clean up .converted.mp4 files
-        if !path.is_file() {
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => {
+                consecutive_errors = 0;
+                entry
+            }
+            Ok(None) => break,
+            Err(e) => {
+                consecutive_errors += 1;
+                eprintln!("[cleanup] Failed to read directory entry: {}", e);
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                    eprintln!("[cleanup] Aborting sweep after consecutive read_dir errors");
+                    break;
+                }
+                continue;
+            }
+        };
+
+        // Use DirEntry::file_type (lstat semantics): skips directories and
+        // symlinks without following them or blocking a Tokio worker thread.
+        let file_type = match entry.file_type().await {
+            Ok(ft) => ft,
+            Err(e) => {
+                eprintln!(
+                    "[cleanup] Failed to read file type for {}: {}",
+                    entry.path().display(),
+                    e
+                );
+                continue;
+            }
+        };
+
+        if !file_type.is_file() {
             continue;
         }
 
-        let is_converted = path
-            .to_str()
-            .map(|s| s.ends_with(".converted.mp4"))
-            .unwrap_or(false);
+        // Check only the filename (works even if parent path contains non-UTF-8).
+        let is_converted = entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".converted.mp4");
 
         if !is_converted {
             continue;
         }
 
-        // Never delete the converted file the user is currently watching, even
-        // if it's older than the cutoff — a long paused review session can keep
-        // a file open for far longer than max_age_days.
-        if let Some(p) = protected {
-            if files_equal(&path, p) {
-                continue;
-            }
-        }
+        let path = entry.path();
 
-        // Check file age
-        let metadata = match tokio::fs::metadata(&path).await {
+        // Check file age without following symlinks.
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
             Ok(m) => m,
             Err(e) => {
                 eprintln!(
@@ -93,23 +148,48 @@ async fn cleanup_old_files(clips_dir: &Path, max_age_days: u64, protected: Optio
             }
         };
 
-        if modified < cutoff {
-            match tokio::fs::remove_file(&path).await {
-                Ok(_) => println!("[cleanup] Removed old converted file: {}", path.display()),
-                Err(e) => eprintln!("[cleanup] Failed to remove {}: {}", path.display(), e),
+        if modified >= cutoff {
+            continue;
+        }
+
+        // Re-check protected `last_play_path` immediately before deletion to
+        // close the TOCTOU window if the user just opened this cached file.
+        if let Some(protected_path) = get_protected().await {
+            if files_equal(&path, &protected_path).await {
+                continue;
             }
+        }
+
+        // Re-check mtime once more right before deletion in case a cache hit
+        // refreshed mtime while the video was opening (before last_play_path
+        // was committed in Phase 3).
+        if let Ok(fresh_meta) = tokio::fs::symlink_metadata(&path).await {
+            if let Ok(fresh_mtime) = fresh_meta.modified() {
+                if fresh_mtime >= cutoff {
+                    continue;
+                }
+            }
+        }
+
+        match tokio::fs::remove_file(&path).await {
+            Ok(_) => println!("[cleanup] Removed old converted file: {}", path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("[cleanup] Failed to remove {}: {}", path.display(), e),
         }
     }
 }
 
-/// Compare two paths for equality, canonicalizing both first so that
+/// Compare two paths for equality, canonicalizing both asynchronously so that
 /// different textual forms of the same file (e.g. relative vs absolute, or
-/// symlinked paths) compare equal.
-fn files_equal(a: &Path, b: &Path) -> bool {
+/// symlinked parent directories) compare equal without blocking Tokio workers.
+async fn files_equal(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+    match (
+        tokio::fs::canonicalize(a).await,
+        tokio::fs::canonicalize(b).await,
+    ) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
@@ -119,15 +199,38 @@ fn files_equal(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
+
+    #[test]
+    fn test_compute_cutoff_handles_overflow_and_clock_skew() {
+        // Huge max_age_days must not panic
+        assert!(compute_cutoff(SystemTime::now(), u64::MAX).is_none());
+        assert!(compute_cutoff(SystemTime::UNIX_EPOCH, u64::MAX).is_none());
+
+        // System clock at UNIX_EPOCH with non-zero max_age_days must not panic
+        // (returns Some(pre-1970) on platforms with signed SystemTime, or None).
+        if let Some(t) = compute_cutoff(SystemTime::UNIX_EPOCH, 7) {
+            assert!(t < SystemTime::UNIX_EPOCH);
+        }
+
+        // Zero days at UNIX_EPOCH returns UNIX_EPOCH
+        assert_eq!(
+            compute_cutoff(SystemTime::UNIX_EPOCH, 0),
+            Some(SystemTime::UNIX_EPOCH)
+        );
+
+        // Normal 7-day cutoff succeeds
+        let now = SystemTime::now();
+        let cutoff = compute_cutoff(now, 7).unwrap();
+        assert!(cutoff < now);
+    }
 
     #[tokio::test]
     async fn test_cleanup_removes_old_converted_files() {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create test files
         let old_file = clips_dir.join("old_video.converted.mp4");
         let new_file = clips_dir.join("new_video.converted.mp4");
         let non_converted = clips_dir.join("original.mp4");
@@ -136,19 +239,14 @@ mod tests {
         fs::write(&new_file, "new content").unwrap();
         fs::write(&non_converted, "original content").unwrap();
 
-        // Make old_file appear old by setting modified time to 10 days ago
         let old_time = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
         let file = fs::File::open(&old_file).unwrap();
         file.set_modified(old_time).unwrap();
 
-        // Run cleanup with 7-day threshold
         cleanup_old_files(&clips_dir, 7, None).await;
 
-        // Old converted file should be removed
         assert!(!old_file.exists());
-        // New converted file should remain
         assert!(new_file.exists());
-        // Non-converted file should remain (even if old)
         assert!(non_converted.exists());
     }
 
@@ -157,7 +255,6 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create various non-.converted.mp4 files
         let files = vec![
             "video.mp4",
             "clip.mkv",
@@ -169,16 +266,13 @@ mod tests {
             let path = clips_dir.join(filename);
             fs::write(&path, "content").unwrap();
 
-            // Make them all old
             let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
             let file = fs::File::open(&path).unwrap();
             file.set_modified(old_time).unwrap();
         }
 
-        // Run cleanup
         cleanup_old_files(&clips_dir, 7, None).await;
 
-        // All files should still exist
         for filename in &files {
             assert!(
                 clips_dir.join(filename).exists(),
@@ -191,8 +285,6 @@ mod tests {
     #[tokio::test]
     async fn test_cleanup_handles_missing_directory() {
         let nonexistent = PathBuf::from("/nonexistent/path/that/does/not/exist");
-
-        // Should not panic, just log error
         cleanup_old_files(&nonexistent, 7, None).await;
     }
 
@@ -201,7 +293,6 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create files with different ages
         let file_5_days = clips_dir.join("5days.converted.mp4");
         let file_10_days = clips_dir.join("10days.converted.mp4");
         let file_20_days = clips_dir.join("20days.converted.mp4");
@@ -210,7 +301,6 @@ mod tests {
         fs::write(&file_10_days, "10 days old").unwrap();
         fs::write(&file_20_days, "20 days old").unwrap();
 
-        // Set modified times
         let now = SystemTime::now();
         fs::File::open(&file_5_days)
             .unwrap()
@@ -225,14 +315,10 @@ mod tests {
             .set_modified(now - Duration::from_secs(20 * 24 * 60 * 60))
             .unwrap();
 
-        // Cleanup with 7-day threshold
         cleanup_old_files(&clips_dir, 7, None).await;
 
-        // 5-day-old file should remain
         assert!(file_5_days.exists());
-        // 10-day-old file should be removed
         assert!(!file_10_days.exists());
-        // 20-day-old file should be removed
         assert!(!file_20_days.exists());
     }
 
@@ -241,28 +327,46 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create a directory with .converted.mp4 name
         let fake_dir = clips_dir.join("fake.converted.mp4");
         std::fs::create_dir(&fake_dir).unwrap();
 
-        // Make it old
         let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
         let file = std::fs::File::open(&fake_dir).unwrap();
         file.set_modified(old_time).unwrap();
 
-        // Run cleanup
         cleanup_old_files(&clips_dir, 7, None).await;
 
-        // Directory should remain (only files are cleaned)
         assert!(fake_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cleanup_ignores_symlinks() {
+        let temp_dir = TempDir::new().unwrap();
+        let clips_dir = temp_dir.path().to_path_buf();
+
+        let target = temp_dir.path().join("real_video.mp4");
+        fs::write(&target, "important video").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
+        fs::File::open(&target)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let link = clips_dir.join("link.converted.mp4");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        cleanup_old_files(&clips_dir, 7, None).await;
+
+        // Symlink and its target must both remain untouched
+        assert!(link.symlink_metadata().is_ok());
+        assert!(target.exists());
     }
 
     #[tokio::test]
     async fn test_cleanup_handles_empty_directory() {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
-
-        // Run cleanup on empty directory - should not panic
         cleanup_old_files(&clips_dir, 7, None).await;
     }
 
@@ -271,14 +375,15 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create a file
         let file = clips_dir.join("test.converted.mp4");
         std::fs::write(&file, "content").unwrap();
 
-        // Run cleanup with 0 days max age - should delete all files
+        // Sleep briefly so the file's mtime is strictly older than the cutoff
+        // even on filesystems with coarse timestamp resolution.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
         cleanup_old_files(&clips_dir, 0, None).await;
 
-        // File should be deleted (it's older than 0 days)
         assert!(!file.exists());
     }
 
@@ -287,18 +392,18 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create an old file
         let file = clips_dir.join("old.converted.mp4");
         std::fs::write(&file, "content").unwrap();
 
-        let old_time = SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60); // 1 year old
+        let old_time = SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
         let f = std::fs::File::open(&file).unwrap();
         f.set_modified(old_time).unwrap();
 
-        // Run cleanup with 2 years max age - should keep the file
         cleanup_old_files(&clips_dir, 730, None).await;
+        assert!(file.exists());
 
-        // File should remain (it's younger than 730 days)
+        // Extreme max_age_days must not panic
+        cleanup_old_files(&clips_dir, u64::MAX, None).await;
         assert!(file.exists());
     }
 
@@ -307,7 +412,6 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create various files with different ages and extensions
         let old_converted = clips_dir.join("old.converted.mp4");
         let new_converted = clips_dir.join("new.converted.mp4");
         let old_regular = clips_dir.join("old.mp4");
@@ -318,17 +422,18 @@ mod tests {
         std::fs::write(&old_regular, "old regular").unwrap();
         std::fs::write(&new_regular, "new regular").unwrap();
 
-        // Make some files old
         let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
-        let f1 = std::fs::File::open(&old_converted).unwrap();
-        f1.set_modified(old_time).unwrap();
-        let f2 = std::fs::File::open(&old_regular).unwrap();
-        f2.set_modified(old_time).unwrap();
+        std::fs::File::open(&old_converted)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::File::open(&old_regular)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
 
-        // Run cleanup with 7 days max age
         cleanup_old_files(&clips_dir, 7, None).await;
 
-        // Only old converted file should be deleted
         assert!(!old_converted.exists());
         assert!(new_converted.exists());
         assert!(old_regular.exists());
@@ -340,14 +445,11 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // Create a new file (created just now)
         let file = clips_dir.join("new.converted.mp4");
         std::fs::write(&file, "content").unwrap();
 
-        // Run cleanup with 7 days max age
         cleanup_old_files(&clips_dir, 7, None).await;
 
-        // File should remain (it's new)
         assert!(file.exists());
     }
 
@@ -356,31 +458,54 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let clips_dir = temp_dir.path().to_path_buf();
 
-        // A converted file that would normally be deleted because
-        // max_age_days = 0 means "anything older than this instant".
         let protected_file = clips_dir.join("playing.converted.mp4");
         std::fs::write(&protected_file, "content").unwrap();
 
-        // A second old file that should still be removed, to prove the
-        // protected guard is targeted rather than disabling cleanup entirely.
         let deletable_file = clips_dir.join("stale.converted.mp4");
         std::fs::write(&deletable_file, "content").unwrap();
-        // Force both files just past the cutoff: sleep so their mtimes are
-        // slightly older than "now" before cleanup computes its cutoff.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
-        // Run cleanup with max_age_days = 0 and the playing file protected.
         cleanup_old_files(&clips_dir, 0, Some(&protected_file)).await;
 
-        // The protected file survives even though it's past the cutoff.
         assert!(
             protected_file.exists(),
             "protected converted file must not be deleted"
         );
-        // The unprotected old file is removed.
         assert!(
             !deletable_file.exists(),
             "non-protected old file should be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_rechecks_protected_before_removal() {
+        let temp_dir = TempDir::new().unwrap();
+        let clips_dir = temp_dir.path().to_path_buf();
+
+        let file = clips_dir.join("just_opened.converted.mp4");
+        std::fs::write(&file, "content").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Verify that the pre-delete guard callback is actually invoked right
+        // before removal and protects the file when it becomes active.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let file_clone = file.clone();
+
+        cleanup_old_files_with_guard(&clips_dir, 0, move || {
+            let calls_ref = Arc::clone(&calls_ref);
+            let file_clone = file_clone.clone();
+            async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Some(file_clone)
+            }
+        })
+        .await;
+
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+        assert!(
+            file.exists(),
+            "file protected at pre-delete re-check must survive"
         );
     }
 }

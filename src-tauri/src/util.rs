@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tauri::Manager;
 
@@ -6,26 +7,43 @@ use tauri::Manager;
 static FFMPEG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static FFPROBE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Resolve a binary name to a full path.
-///
-/// Resolution order:
-/// 1. Sidecar binary (bundled with the app)
-/// 2. System PATH (with macOS homebrew path checks)
-///
-/// The sidecar binary is expected to be at the location returned by
-/// `tauri::AppHandle::path_resolver().resolve_resource()`.
-///
-/// Falls back to looking up the binary in the system PATH if the sidecar
-/// is not found (useful during development).
-///
-/// On macOS, GUI apps launched from Finder/Dock do not inherit the user's
-/// shell PATH, so `Command::new("ffmpeg")` fails with ENOENT even when the
-/// binary is installed via Homebrew. This function checks well-known paths
-/// and falls back to the bare name (which works when PATH is available).
-pub fn resolve_binary(name: &str) -> PathBuf {
-    // First, try to get the sidecar path from the app handle
-    if let Some(sidecar_path) = get_sidecar_path(name) {
-        if sidecar_path.exists() {
+/// Returns true if `path` exists, resolves to a regular file (not a directory),
+/// and on Unix has at least one executable bit set.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Core resolution logic factored out so tests can supply custom sidecar,
+/// `$PATH`, and fallback directories without mutating global environment state.
+fn resolve_binary_with(
+    name: &str,
+    sidecar: Option<PathBuf>,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[&Path],
+) -> PathBuf {
+    // Reject empty names or explicit paths immediately — callers who pass a
+    // path (relative or absolute) expect it back verbatim.
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return PathBuf::from(name);
+    }
+
+    // 1. Sidecar binary (bundled with the app)
+    if let Some(sidecar_path) = sidecar {
+        if is_executable_file(&sidecar_path) {
             println!(
                 "[binary] {} resolved to sidecar: {}",
                 name,
@@ -35,25 +53,70 @@ pub fn resolve_binary(name: &str) -> PathBuf {
         }
     }
 
-    // Fall back to system PATH with macOS homebrew checks
-    #[cfg(target_os = "macos")]
-    {
-        let candidates = [
-            format!("/opt/homebrew/bin/{}", name),
-            format!("/usr/local/bin/{}", name),
-        ];
-        for candidate in &candidates {
-            let path = PathBuf::from(candidate);
-            if path.exists() {
-                println!("[binary] {} resolved to homebrew: {}", name, path.display());
-                return path;
+    // 2. System PATH (so user-configured PATH takes precedence over Homebrew)
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                println!(
+                    "[binary] {} resolved to system PATH: {}",
+                    name,
+                    candidate.display()
+                );
+                return candidate;
+            }
+            #[cfg(windows)]
+            if !name.to_ascii_lowercase().ends_with(".exe") {
+                let exe_candidate = dir.join(format!("{}.exe", name));
+                if is_executable_file(&exe_candidate) {
+                    println!(
+                        "[binary] {} resolved to system PATH: {}",
+                        name,
+                        exe_candidate.display()
+                    );
+                    return exe_candidate;
+                }
             }
         }
     }
 
-    // Final fallback: bare name (works when PATH is available)
-    println!("[binary] {} resolved to system PATH", name);
+    // 3. Well-known fallback directories (e.g. macOS Homebrew when launched
+    // from Finder/Dock without the user's shell PATH)
+    for dir in fallback_dirs {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            println!(
+                "[binary] {} resolved to fallback: {}",
+                name,
+                candidate.display()
+            );
+            return candidate;
+        }
+    }
+
+    // 4. Final fallback: bare name
+    println!("[binary] {} falling back to bare name", name);
     PathBuf::from(name)
+}
+
+/// Resolve a binary name to a full path.
+///
+/// Resolution order:
+/// 1. Sidecar binary (bundled with the app)
+/// 2. System `$PATH`
+/// 3. macOS Homebrew fallback (`/opt/homebrew/bin`, `/usr/local/bin`)
+/// 4. Bare binary name
+///
+/// If `name` is empty or contains a path separator (`/` or `\`), it is
+/// returned as-is without searching.
+pub fn resolve_binary(name: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let fallbacks: &[&Path] = &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
+    #[cfg(not(target_os = "macos"))]
+    let fallbacks: &[&Path] = &[];
+
+    let path_env = std::env::var_os("PATH");
+    resolve_binary_with(name, get_sidecar_path(name), path_env.as_deref(), fallbacks)
 }
 
 /// Get the sidecar path for a binary.
@@ -86,30 +149,31 @@ pub fn init_sidecar_paths(app: &tauri::AppHandle) {
     }
 }
 
+/// Compute the target-triple sidecar filename for a given tool, OS, and arch.
+fn sidecar_name_for(tool: &str, os: &str, arch: &str) -> String {
+    match os {
+        "macos" => match arch {
+            "aarch64" => format!("{}-aarch64-apple-darwin", tool),
+            "x86_64" => format!("{}-x86_64-apple-darwin", tool),
+            other => format!("{}-{}-apple-darwin", tool, other),
+        },
+        "windows" => match arch {
+            "aarch64" => format!("{}-aarch64-pc-windows-msvc.exe", tool),
+            "x86_64" => format!("{}-x86_64-pc-windows-msvc.exe", tool),
+            other => format!("{}-{}-pc-windows-msvc.exe", tool, other),
+        },
+        "linux" => match arch {
+            "aarch64" => format!("{}-aarch64-unknown-linux-gnu", tool),
+            "x86_64" => format!("{}-x86_64-unknown-linux-gnu", tool),
+            other => format!("{}-{}-unknown-linux-gnu", tool, other),
+        },
+        other_os => format!("{}-{}-{}", tool, arch, other_os),
+    }
+}
+
 /// Get the sidecar binary name for a given tool (ffmpeg or ffprobe).
 fn sidecar_name(tool: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        #[cfg(target_arch = "aarch64")]
-        {
-            format!("{}-aarch64-apple-darwin", tool)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            format!("{}-x86_64-apple-darwin", tool)
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        format!("{}-x86_64-pc-windows-msvc.exe", tool)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        format!("{}-x86_64-unknown-linux-gnu", tool)
-    }
+    sidecar_name_for(tool, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Get the FFmpeg sidecar binary name.
@@ -122,14 +186,10 @@ pub fn ffprobe_sidecar_name() -> String {
     sidecar_name("ffprobe")
 }
 
-/// Get the application config directory.
-///
-/// Falls back from the platform config dir → the user's home/.config → the
-/// current working directory, so the app keeps working (with a warning) even
-/// in sandboxed/headless contexts where `dirs::config_dir()` returns None.
-pub fn app_config_dir() -> PathBuf {
-    let base = dirs::config_dir().or_else(|| {
-        dirs::home_dir().map(|h| {
+/// Compute the application config directory from candidate base directories.
+fn app_config_dir_from(config_dir: Option<PathBuf>, home_dir: Option<PathBuf>) -> PathBuf {
+    let base = config_dir.or_else(|| {
+        home_dir.map(|h| {
             eprintln!("[warn] Platform config dir unavailable; using ~/.config as fallback");
             h.join(".config")
         })
@@ -143,49 +203,61 @@ pub fn app_config_dir() -> PathBuf {
     base.join("jorja-clipper")
 }
 
+/// Get the application config directory.
+///
+/// Falls back from the platform config dir → the user's home/.config → the
+/// current working directory, so the app keeps working (with a warning) even
+/// in sandboxed/headless contexts where `dirs::config_dir()` returns None.
+pub fn app_config_dir() -> PathBuf {
+    app_config_dir_from(dirs::config_dir(), dirs::home_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+
+    fn create_test_binary(dir: &Path, name: &str, executable: bool) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        path
+    }
 
     #[test]
     fn test_resolve_binary_fallback() {
         // Without initialization, should fall back to system PATH or homebrew paths
         let path = resolve_binary("ffmpeg");
-        // On macOS, it might resolve to a homebrew path, so just check it's not empty
         assert!(!path.as_os_str().is_empty());
     }
 
     #[test]
     fn test_resolve_binary_unknown_name() {
-        // Unknown binary should fall back to bare name
         let path = resolve_binary("nonexistent-tool");
-        assert_eq!(path, PathBuf::from("nonexistent-tool"));
+        assert_eq!(path, Path::new("nonexistent-tool"));
     }
 
     #[test]
     fn test_get_sidecar_path_unknown_binary() {
-        // Unknown binary names should return None
-        let path = get_sidecar_path("unknown-tool");
-        assert!(path.is_none());
-
-        let path = get_sidecar_path("ffmpeg-custom");
-        assert!(path.is_none());
+        assert!(get_sidecar_path("unknown-tool").is_none());
+        assert!(get_sidecar_path("ffmpeg-custom").is_none());
     }
 
     #[test]
     fn test_get_sidecar_path_ffmpeg() {
-        // Should return None if not initialized
-        let path = get_sidecar_path("ffmpeg");
-        // May or may not be Some depending on test order, just ensure it doesn't panic
-        let _ = path;
+        let _ = get_sidecar_path("ffmpeg");
     }
 
     #[test]
     fn test_get_sidecar_path_ffprobe() {
-        // Should return None if not initialized
-        let path = get_sidecar_path("ffprobe");
-        // May or may not be Some depending on test order, just ensure it doesn't panic
-        let _ = path;
+        let _ = get_sidecar_path("ffprobe");
     }
 
     #[test]
@@ -214,6 +286,38 @@ mod tests {
     }
 
     #[test]
+    fn test_sidecar_name_for_all_platforms_and_arches() {
+        assert_eq!(
+            sidecar_name_for("ffmpeg", "macos", "aarch64"),
+            "ffmpeg-aarch64-apple-darwin"
+        );
+        assert_eq!(
+            sidecar_name_for("ffmpeg", "macos", "x86_64"),
+            "ffmpeg-x86_64-apple-darwin"
+        );
+        assert_eq!(
+            sidecar_name_for("ffprobe", "linux", "x86_64"),
+            "ffprobe-x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            sidecar_name_for("ffprobe", "linux", "aarch64"),
+            "ffprobe-aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            sidecar_name_for("ffmpeg", "windows", "x86_64"),
+            "ffmpeg-x86_64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            sidecar_name_for("ffmpeg", "windows", "aarch64"),
+            "ffmpeg-aarch64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            sidecar_name_for("ffmpeg", "freebsd", "riscv64"),
+            "ffmpeg-riscv64-freebsd"
+        );
+    }
+
+    #[test]
     fn test_app_config_dir() {
         let config_dir = app_config_dir();
         assert!(config_dir.ends_with("jorja-clipper"));
@@ -223,28 +327,31 @@ mod tests {
     #[test]
     fn test_app_config_dir_is_absolute() {
         let config_dir = app_config_dir();
-        // Should be an absolute path (or "." if config_dir() fails)
-        assert!(config_dir.is_absolute() || config_dir == PathBuf::from("./jorja-clipper"));
+        assert!(config_dir.is_absolute() || config_dir == Path::new("./jorja-clipper"));
     }
 
     #[test]
     fn test_sidecar_name_linux() {
         #[cfg(target_os = "linux")]
         {
-            let name = sidecar_name("ffmpeg");
-            assert_eq!(name, "ffmpeg-x86_64-unknown-linux-gnu");
-
-            let name = sidecar_name("ffprobe");
-            assert_eq!(name, "ffprobe-x86_64-unknown-linux-gnu");
-
-            let name = sidecar_name("custom-tool");
-            assert_eq!(name, "custom-tool-x86_64-unknown-linux-gnu");
+            let arch = std::env::consts::ARCH;
+            assert_eq!(
+                sidecar_name("ffmpeg"),
+                format!("ffmpeg-{}-unknown-linux-gnu", arch)
+            );
+            assert_eq!(
+                sidecar_name("ffprobe"),
+                format!("ffprobe-{}-unknown-linux-gnu", arch)
+            );
+            assert_eq!(
+                sidecar_name("custom-tool"),
+                format!("custom-tool-{}-unknown-linux-gnu", arch)
+            );
         }
     }
 
     #[test]
     fn test_resolve_binary_multiple_calls() {
-        // Ensure resolve_binary is idempotent
         let path1 = resolve_binary("ffmpeg");
         let path2 = resolve_binary("ffmpeg");
         assert_eq!(path1, path2);
@@ -256,9 +363,8 @@ mod tests {
 
     #[test]
     fn test_resolve_binary_empty_name() {
-        // Empty name should still return a path (bare name fallback)
         let path = resolve_binary("");
-        assert_eq!(path, PathBuf::from(""));
+        assert_eq!(path, Path::new(""));
     }
 
     #[test]
@@ -283,59 +389,47 @@ mod tests {
 
     #[test]
     fn test_resolve_binary_ffmpeg() {
-        // This should try to resolve ffmpeg from sidecar paths first
         let path = resolve_binary("ffmpeg");
-        // On test environment, it will likely fall back to system PATH
-        assert!(path.to_str().unwrap().contains("ffmpeg") || path == PathBuf::from("ffmpeg"));
+        assert!(path.to_str().unwrap().contains("ffmpeg") || path == Path::new("ffmpeg"));
     }
 
     #[test]
     fn test_resolve_binary_ffprobe() {
-        // This should try to resolve ffprobe from sidecar paths first
         let path = resolve_binary("ffprobe");
-        // On test environment, it will likely fall back to system PATH
-        assert!(path.to_str().unwrap().contains("ffprobe") || path == PathBuf::from("ffprobe"));
+        assert!(path.to_str().unwrap().contains("ffprobe") || path == Path::new("ffprobe"));
     }
 
     #[test]
     fn test_app_config_dir_structure() {
         let config_dir = app_config_dir();
-        // The config directory should end with jorja-clipper
         assert!(config_dir.to_str().unwrap().ends_with("jorja-clipper"));
     }
 
     #[test]
     fn test_resolve_binary_unknown_binary() {
-        // Test with an unknown binary name
         let path = resolve_binary("unknown_binary_xyz");
-        // Should return the bare name as fallback
         assert_eq!(path.to_str().unwrap(), "unknown_binary_xyz");
     }
 
     #[test]
     fn test_resolve_binary_empty_string() {
-        // Test with empty string
         let path = resolve_binary("");
-        // Should return empty path
         assert_eq!(path.to_str().unwrap(), "");
     }
 
     #[test]
     fn test_resolve_binary_with_extension() {
-        // Test with binary name that has extension
         let path = resolve_binary("ffmpeg.exe");
-        // Should return the name as-is
         assert!(path.to_str().unwrap().contains("ffmpeg.exe"));
     }
 
     #[test]
     fn test_app_config_dir_is_absolute_or_relative() {
         let config_dir = app_config_dir();
-        // The config directory should be either absolute or relative to current dir
         let path_str = config_dir.to_str().unwrap();
         assert!(
             config_dir.is_absolute()
-                || path_str.starts_with(".")
+                || path_str.starts_with('.')
                 || path_str.starts_with("jorja-clipper"),
             "Config dir should be absolute or relative: {}",
             path_str
@@ -344,35 +438,110 @@ mod tests {
 
     #[test]
     fn test_app_config_dir_can_be_created() {
-        let config_dir = app_config_dir();
+        // Test directory creation in an isolated TempDir — never touch or delete
+        // the real user's production app_config_dir().
+        let temp_dir = TempDir::new().unwrap();
+        let config_dir = app_config_dir_from(Some(temp_dir.path().to_path_buf()), None);
+        assert_eq!(config_dir, temp_dir.path().join("jorja-clipper"));
 
-        // Try to create the config directory
-        let result = std::fs::create_dir_all(&config_dir);
-        assert!(result.is_ok(), "Should be able to create config directory");
-
-        // Verify it exists
+        std::fs::create_dir_all(&config_dir).expect("Should be able to create config directory");
         assert!(
-            config_dir.exists(),
+            config_dir.is_dir(),
             "Config directory should exist after creation"
         );
 
-        // Clean up
-        let _ = std::fs::remove_dir_all(&config_dir);
+        // Verify fallback chain when platform config_dir is unavailable
+        let home_fallback = app_config_dir_from(None, Some(temp_dir.path().to_path_buf()));
+        assert_eq!(
+            home_fallback,
+            temp_dir.path().join(".config").join("jorja-clipper")
+        );
+
+        let cwd_fallback = app_config_dir_from(None, None);
+        assert_eq!(cwd_fallback, Path::new("./jorja-clipper"));
     }
 
     #[test]
     fn test_resolve_binary_with_path_separator() {
-        // Test with binary name that includes path separator
         let path = resolve_binary("./ffmpeg");
-        // Should return the name as-is
         assert_eq!(path.to_str().unwrap(), "./ffmpeg");
+
+        let win_path = resolve_binary(r"C:\ffmpeg\bin\ffmpeg.exe");
+        assert_eq!(win_path.to_str().unwrap(), r"C:\ffmpeg\bin\ffmpeg.exe");
     }
 
     #[test]
     fn test_resolve_binary_absolute_path() {
-        // Test with absolute path
         let path = resolve_binary("/usr/bin/ffmpeg");
-        // Should return the path as-is
         assert_eq!(path.to_str().unwrap(), "/usr/bin/ffmpeg");
+    }
+
+    #[test]
+    fn test_resolve_binary_order_and_file_checks() {
+        let sidecar_dir = TempDir::new().unwrap();
+        let path_dir = TempDir::new().unwrap();
+        let fallback_dir = TempDir::new().unwrap();
+
+        let sidecar_bin = create_test_binary(sidecar_dir.path(), "mytool", true);
+        let path_bin = create_test_binary(path_dir.path(), "mytool", true);
+        let fallback_bin = create_test_binary(fallback_dir.path(), "mytool", true);
+
+        let joined_path = std::env::join_paths([path_dir.path()]).unwrap();
+
+        // 1. Sidecar wins over PATH and fallback
+        let resolved = resolve_binary_with(
+            "mytool",
+            Some(sidecar_bin.clone()),
+            Some(joined_path.as_os_str()),
+            &[fallback_dir.path()],
+        );
+        assert_eq!(resolved, sidecar_bin);
+
+        // 2. PATH wins over Homebrew/fallback when sidecar is absent
+        let resolved = resolve_binary_with(
+            "mytool",
+            None,
+            Some(joined_path.as_os_str()),
+            &[fallback_dir.path()],
+        );
+        assert_eq!(resolved, path_bin);
+
+        // 3. Fallback used when neither sidecar nor PATH contains the binary
+        let empty_dir = TempDir::new().unwrap();
+        let empty_path = std::env::join_paths([empty_dir.path()]).unwrap();
+        let resolved = resolve_binary_with(
+            "mytool",
+            None,
+            Some(empty_path.as_os_str()),
+            &[fallback_dir.path()],
+        );
+        assert_eq!(resolved, fallback_bin);
+
+        // 4. Directories with the same name as the binary are ignored
+        let dir_only = TempDir::new().unwrap();
+        std::fs::create_dir(dir_only.path().join("mytool")).unwrap();
+        let dir_path = std::env::join_paths([dir_only.path()]).unwrap();
+        let resolved = resolve_binary_with(
+            "mytool",
+            Some(dir_only.path().join("mytool")),
+            Some(dir_path.as_os_str()),
+            &[dir_only.path()],
+        );
+        assert_eq!(resolved, Path::new("mytool"));
+
+        // 5. On Unix, non-executable files are ignored
+        #[cfg(unix)]
+        {
+            let nonexec_dir = TempDir::new().unwrap();
+            let nonexec_file = create_test_binary(nonexec_dir.path(), "mytool", false);
+            let nonexec_path = std::env::join_paths([nonexec_dir.path()]).unwrap();
+            let resolved = resolve_binary_with(
+                "mytool",
+                Some(nonexec_file),
+                Some(nonexec_path.as_os_str()),
+                &[nonexec_dir.path()],
+            );
+            assert_eq!(resolved, Path::new("mytool"));
+        }
     }
 }
