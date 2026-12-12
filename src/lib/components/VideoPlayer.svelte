@@ -41,7 +41,7 @@
   function withCacheBuster(url: string, key: string): string {
     if (!url) return '';
     const sep = url.includes('?') ? '&' : '?';
-    return `${url}${sep}v=${encodeURIComponent(key)}`;
+    return `${url}${sep}cb=${encodeURIComponent(key)}`;
   }
 
   // Reset playback state whenever a new video is loaded (including reopening the same file).
@@ -268,6 +268,12 @@
     if (!videoElement || isConverting || isOpening || !activeStreamUrl) return;
     if (videoElement.paused) {
       videoElement.play().catch((err) => {
+        if (
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err as { name?: string } | null | undefined)?.name === 'AbortError'
+        ) {
+          return;
+        }
         console.error('Failed to play video:', err);
         paused = true;
         playbackError = err instanceof Error ? err.message : 'Unable to play video.';

@@ -2,7 +2,7 @@
 
 ## Summary
 
-The Rust backend test suite contains **215 tests** (**208** inline unit tests across 10 source modules + **7** integration tests in `src-tauri/tests/integration_tests.rs`). The frontend does not currently have a unit test framework and is validated via TypeScript/Svelte static analysis (`npm run check`).
+The Rust backend test suite contains **256 tests** (**249** inline unit tests across 10 source modules + **7** integration tests in `src-tauri/tests/integration_tests.rs`). The frontend does not currently have a unit test framework and is validated via TypeScript/Svelte static analysis (`npm run check`).
 
 ### Key Architecture Milestones
 
@@ -14,19 +14,19 @@ The Rust backend test suite contains **215 tests** (**208** inline unit tests ac
 
 | File | Tests | Scope |
 |---|---|---|
-| `src-tauri/src/converter.rs` | 39 | Format compatibility, output paths, progress parsing, FFmpeg conversion & `ffprobe` duration |
-| `src-tauri/src/commands.rs` | 29 | `*_logic` command handlers (`open_video`, `save_clip`, `delete_clip`, settings, clips, state transitions) |
-| `src-tauri/src/clipper.rs` | 25 | Time/buffer calculations, clip numbering, FFmpeg stream-copy & transcode fallback |
-| `src-tauri/src/util.rs` | 23 | Binary resolution (sidecar, PATH, macOS Homebrew), sidecar naming, config dir resolution |
-| `src-tauri/src/settings.rs` | 18 | Settings defaults, JSON serialization/deserialization, persistence roundtrips, theme handling |
-| `src-tauri/src/storage.rs` | 17 | SQLite CRUD operations, datetime parsing, ordering, concurrent access |
-| `src-tauri/src/controller.rs` | 16 | Orchestration, settings validation, stale clip pruning |
+| `src-tauri/src/converter.rs` | 44 | Format compatibility, output paths, progress parsing, FFmpeg conversion & `ffprobe` duration |
+| `src-tauri/src/commands.rs` | 34 | `*_logic` command handlers (`open_video`, `save_clip`, `delete_clip`, settings, clips, state transitions) |
+| `src-tauri/src/clipper.rs` | 30 | Time/buffer calculations, clip numbering, FFmpeg stream-copy & transcode fallback |
+| `src-tauri/src/util.rs` | 25 | Binary resolution (sidecar, PATH, macOS Homebrew), sidecar naming, config dir resolution |
+| `src-tauri/src/controller.rs` | 23 | Orchestration, settings validation, stale clip pruning |
+| `src-tauri/src/settings.rs` | 21 | Settings defaults, JSON serialization/deserialization, persistence roundtrips, theme handling |
+| `src-tauri/src/storage.rs` | 21 | SQLite CRUD operations, datetime parsing, ordering, concurrent access |
+| `src-tauri/src/video_server.rs` | 21 | Local HTTP streaming server, byte range requests, `HEAD`, MIME types, error responses |
 | `src-tauri/src/error.rs` | 16 | `AppError` variants, display formatting, `From` conversions |
-| `src-tauri/src/video_server.rs` | 14 | Local HTTP streaming server, byte range requests, `HEAD`, MIME types, error responses |
-| `src-tauri/src/cleanup.rs` | 11 | Cache pruning by age, filename filtering, directory scanning |
+| `src-tauri/src/cleanup.rs` | 14 | Cache pruning by age, filename filtering, directory scanning |
 | `src-tauri/tests/integration_tests.rs` | 7 | Multi-component controller, storage, settings, and video server workflow tests |
 | `src-tauri/src/lib.rs` / `src-tauri/src/main.rs` | 0 | Module exports and Tauri runtime bootstrap |
-| **Total** | **215** | **208 unit + 7 integration** |
+| **Total** | **256** | **249 unit + 7 integration** |
 
 ## What Remains Outside Unit Tests
 
