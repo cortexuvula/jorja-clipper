@@ -6,8 +6,29 @@ use tokio::sync::Mutex;
 
 use jorja_clipper::{cleanup, commands, controller, util, video_server};
 
+fn main() {
+    // GtkFileChooserNative otherwise uses its own GTK chooser in AppImages.
+    // Prefer the desktop's chooser on Hyprland so it follows the host's dialog
+    // and scaling setup. Do this before GTK caches the preference or Tokio
+    // starts worker threads, and preserve explicit user overrides.
+    #[cfg(target_os = "linux")]
+    {
+        let is_hyprland = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+            desktop
+                .split(':')
+                .any(|name| name.eq_ignore_ascii_case("Hyprland"))
+        }) || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
+            .is_some_and(|signature| !signature.is_empty());
+        if is_hyprland && std::env::var_os("GTK_USE_PORTAL").is_none() {
+            std::env::set_var("GTK_USE_PORTAL", "1");
+        }
+    }
+
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let ctrl = match controller::Controller::new() {
         Ok(c) => c,
         Err(e) => {

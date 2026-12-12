@@ -2,14 +2,42 @@
 
 Jorja Clipper follows the window size assigned by the compositor. Narrow tiles
 stack the clip history below the player, controls wrap, and short windows allow
-scrolling. Settings and confirmation dialogs fit within the available viewport
-and scroll when their contents are taller than the window.
+scrolling. The in-app Settings and discard-confirmation dialogs fit within the
+available viewport and scroll when their contents are taller than the window.
 
 The initial window uses Tauri's `preventOverflow` setting to fit the available
 work area when GTK supplies primary-monitor information. This only applies when
 creating the window; subsequent sizes remain under the window manager's control.
 There is no fixed minimum window size or application override for display
 scaling. See [Tauri's window options](https://v2.tauri.app/reference/javascript/api/namespacewindow/#windowoptions).
+
+## Open and folder-selection dialogs
+
+The native file picker is a separate window, so the app's responsive layout and
+`preventOverflow` setting cannot resize it. On Hyprland, Jorja defaults
+`GTK_USE_PORTAL` to `1` before starting GTK. This asks `GtkFileChooserNative` to
+use the desktop's configured file-picker service for Open and the output-folder
+Browse button. Its sizing and scaling are then managed by the desktop's chooser.
+See [GTK's portal selection](https://github.com/GNOME/gtk/blob/gtk-3-24/gtk/gtkprivate.c)
+and [Omarchy's portal configuration](https://github.com/omacom/omarchy/blob/quattro/config/xdg-desktop-portal/hyprland-portals.conf).
+
+Existing `GTK_USE_PORTAL` values are respected. Other desktop sessions keep
+their existing dialog behavior. Native message dialogs, including the large-file
+conversion warning, continue to use GTK and do not need `zenity`.
+
+To try the desktop picker with an older AppImage, close the running app and
+launch it from the folder containing the download:
+
+```sh
+GTK_USE_PORTAL=1 ./Jorja.Clipper_0.6.5_amd64.AppImage
+```
+
+The session must have a working `xdg-desktop-portal` file-picker backend.
+If the picker does not appear or stops responding, close Jorja and relaunch with
+`GTK_USE_PORTAL=0` to use the GTK chooser while troubleshooting the desktop
+portal. This preference selects a chooser; it does not guarantee its dimensions.
+If other apps' portal dialogs are also oversized, their shared desktop chooser
+or window rules need adjustment.
 
 ## Scaling
 
@@ -45,9 +73,11 @@ check the following on the target Omarchy/Hyprland session:
    scales you use. Check that button text and dialog content remain readable.
 4. Toggle compositor fullscreen and native video fullscreen, then return to a
    tile. The player and controls should resize to the new area.
-5. Open a video through the native file chooser and return to the main window.
-   O and the configured clip hotkey (C by default) should work when Jorja has
-   keyboard focus; they are not system-wide hotkeys.
+5. Open a video through the native file chooser. At each display scale, verify
+   that the chooser and its Open/Cancel buttons fit on screen. Repeat with the
+   output-folder Browse button in Settings, and test both selecting and canceling.
+   O and the configured clip hotkey (C by default) should work after returning
+   keyboard focus to Jorja; they are not system-wide hotkeys.
 
 Browser viewport tests cover responsive layout and focus behavior. A native
 Linux run is still needed to verify the compositor, display backend, file
