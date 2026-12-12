@@ -206,6 +206,28 @@ verify_macos_arch() {
     echo "✓ Verified Mach-O architecture ($expected_arch): $binary_path"
 }
 
+extract_zip() {
+    local archive="$1"
+    local dest="$2"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$archive" -d "$dest"
+    elif command -v 7z >/dev/null 2>&1; then
+        7z x -y -o"$dest" "$archive" >/dev/null
+    elif command -v powershell.exe >/dev/null 2>&1; then
+        local win_archive="$archive" win_dest="$dest"
+        if command -v cygpath >/dev/null 2>&1; then
+            win_archive="$(cygpath -w "$archive")"
+            win_dest="$(cygpath -w "$dest")"
+        fi
+        powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$win_archive' -DestinationPath '$win_dest' -Force"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -e "$archive" "$dest"
+    else
+        echo "✗ Error: No zip extraction tool found (need unzip, 7z, powershell.exe, or python3)" >&2
+        return 1
+    fi
+}
+
 find_extracted_binary() {
     local search_dir="$1"
     local binary_name="$2"
@@ -276,7 +298,7 @@ download_macos() {
 
     download_file "$ffmpeg_url" "$TEMP_DIR/ffmpeg.zip"
     verify_sha256 "$TEMP_DIR/ffmpeg.zip" "$ffmpeg_sha" "macOS $expected_arch ffmpeg" "$ffmpeg_env"
-    unzip -q "$TEMP_DIR/ffmpeg.zip" -d "$TEMP_DIR/ffmpeg-extract"
+    extract_zip "$TEMP_DIR/ffmpeg.zip" "$TEMP_DIR/ffmpeg-extract"
     local extracted_ffmpeg
     extracted_ffmpeg="$(find_extracted_binary "$TEMP_DIR/ffmpeg-extract" "ffmpeg")"
     rm -f "$dest_ffmpeg"
@@ -286,7 +308,7 @@ download_macos() {
 
     download_file "$ffprobe_url" "$TEMP_DIR/ffprobe.zip"
     verify_sha256 "$TEMP_DIR/ffprobe.zip" "$ffprobe_sha" "macOS $expected_arch ffprobe" "$ffprobe_env"
-    unzip -q "$TEMP_DIR/ffprobe.zip" -d "$TEMP_DIR/ffprobe-extract"
+    extract_zip "$TEMP_DIR/ffprobe.zip" "$TEMP_DIR/ffprobe-extract"
     local extracted_ffprobe
     extracted_ffprobe="$(find_extracted_binary "$TEMP_DIR/ffprobe-extract" "ffprobe")"
     rm -f "$dest_ffprobe"
@@ -380,7 +402,7 @@ download_windows() {
 
     download_file "$FFMPEG_WINDOWS_X86_64_URL" "$TEMP_DIR/ffmpeg.zip"
     verify_sha256 "$TEMP_DIR/ffmpeg.zip" "$FFMPEG_SHA256_WINDOWS_X86_64" "Windows x86_64 ffmpeg archive" "FFMPEG_SHA256_WINDOWS_X86_64"
-    unzip -q "$TEMP_DIR/ffmpeg.zip" -d "$TEMP_DIR/extract"
+    extract_zip "$TEMP_DIR/ffmpeg.zip" "$TEMP_DIR/extract"
 
     local extracted_ffmpeg extracted_ffprobe
     extracted_ffmpeg="$(find_extracted_binary "$TEMP_DIR/extract" "ffmpeg.exe")"
