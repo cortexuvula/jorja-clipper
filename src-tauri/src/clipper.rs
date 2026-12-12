@@ -241,6 +241,8 @@ impl Clipper {
             "-dn".to_string(),
             "-c:v".to_string(),
             "libx264".to_string(),
+            "-vf".to_string(),
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string(),
             "-pix_fmt".to_string(),
             "yuv420p".to_string(),
             "-preset".to_string(),
@@ -305,7 +307,20 @@ impl Clipper {
         .await;
 
         let needs_transcode_retry = match copy_run {
-            Ok(()) => !Self::clip_has_valid_duration(output_path, start_time, end_time).await,
+            Ok(()) => {
+                match Self::clip_has_valid_duration(output_path, start_time, end_time).await {
+                    Ok(valid) => !valid,
+                    Err(e) => {
+                        // Preserve a non-empty lossless clip when ffprobe cannot be
+                        // launched instead of forcing a potentially lossy retry.
+                        eprintln!(
+                            "[clipper] Warning: {}; accepting non-empty stream-copy clip",
+                            e
+                        );
+                        false
+                    }
+                }
+            }
             Err(ClipRunError::Permanent(e)) => return Err(e),
             Err(ClipRunError::Retryable(_)) => true,
         };
@@ -325,6 +340,23 @@ impl Clipper {
             )
             .await
             .map_err(ClipRunError::into_app_error)?;
+
+            // FFmpeg can exit successfully with only audio when the requested
+            // interval is past the final video frame. A retry must produce
+            // usable video before it can be recorded as a saved highlight.
+            let validation_error =
+                match Self::clip_has_valid_duration(output_path, start_time, end_time).await {
+                    Ok(true) => None,
+                    Ok(false) => Some(AppError::Clip(format!(
+                        "The selected interval ({:.3}s–{:.3}s) did not produce a valid video clip. Select an interval containing video frames.",
+                        start_time, end_time
+                    ))),
+                    Err(error) => Some(error),
+                };
+            if let Some(error) = validation_error {
+                let _ = tokio::fs::remove_file(output_path).await;
+                return Err(error);
+            }
         }
 
         Ok(ClipResult {
@@ -398,18 +430,21 @@ impl Clipper {
     /// Probe the produced clip with `ffprobe` to verify it contains a valid
     /// video stream and a plausible duration.
     ///
-    /// If `ffprobe` itself cannot be spawned (e.g. missing binary), logs a
-    /// warning and returns `true` for a non-empty clip rather than discarding
-    /// a valid lossless clip and forcing a slow lossy re-encode.
-    async fn clip_has_valid_duration(output_path: &Path, start_time: f64, end_time: f64) -> bool {
+    /// A probe launch failure is distinct from an invalid clip: the lossless
+    /// pass may preserve its output, but transcode output must be verified.
+    async fn clip_has_valid_duration(
+        output_path: &Path,
+        start_time: f64,
+        end_time: f64,
+    ) -> AppResult<bool> {
         let Some(out_str) = output_path.to_str() else {
-            return false;
+            return Ok(false);
         };
         let Ok(meta) = tokio::fs::metadata(output_path).await else {
-            return false;
+            return Ok(false);
         };
         if !meta.is_file() || meta.len() == 0 {
-            return false;
+            return Ok(false);
         }
 
         let mut cmd = Command::new(crate::util::resolve_binary("ffprobe"));
@@ -434,24 +469,18 @@ impl Clipper {
         #[cfg(windows)]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-        let output = match cmd.output().await {
-            Ok(o) => o,
-            Err(e) => {
-                // Do not discard a non-empty clip or force lossy re-encoding
-                // merely because ffprobe could not be spawned.
-                eprintln!(
-                    "[clipper] Warning: ffprobe unavailable ({}); accepting non-empty clip",
-                    e
-                );
-                return true;
-            }
-        };
+        let output = cmd.output().await.map_err(|e| {
+            AppError::Ffmpeg(format!(
+                "Could not run ffprobe to verify the saved clip: {}",
+                e
+            ))
+        })?;
         if !output.status.success() {
-            return false;
+            return Ok(false);
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Self::parse_clip_probe_valid(&stdout, start_time, end_time)
+        Ok(Self::parse_clip_probe_valid(&stdout, start_time, end_time))
     }
 
     /// Parse `ffprobe` output for video stream presence, non-zero frame count
@@ -847,7 +876,9 @@ mod tests {
         assert!(out.status.success(), "ffmpeg should produce a test clip");
 
         assert!(
-            Clipper::clip_has_valid_duration(&clip_path, 0.0, 0.5).await,
+            Clipper::clip_has_valid_duration(&clip_path, 0.0, 0.5)
+                .await
+                .unwrap(),
             "a valid short clip must not be flagged as degenerate"
         );
     }
@@ -861,14 +892,18 @@ mod tests {
         let empty = temp_dir.path().join("empty.mp4");
         std::fs::write(&empty, b"").unwrap();
         assert!(
-            !Clipper::clip_has_valid_duration(&empty, 0.0, 2.0).await,
+            !Clipper::clip_has_valid_duration(&empty, 0.0, 2.0)
+                .await
+                .unwrap(),
             "empty file should be flagged as invalid"
         );
 
         let corrupt = temp_dir.path().join("corrupt.mp4");
         std::fs::write(&corrupt, b"not a video at all").unwrap();
         assert!(
-            !Clipper::clip_has_valid_duration(&corrupt, 0.0, 2.0).await,
+            !Clipper::clip_has_valid_duration(&corrupt, 0.0, 2.0)
+                .await
+                .unwrap(),
             "corrupt file should be flagged as invalid"
         );
     }
@@ -915,6 +950,100 @@ mod tests {
         assert_eq!(clip_result.end_time, 7.0);
         assert!(clip_result.error.is_none());
         assert!(output_path.exists(), "Output clip should exist");
+    }
+
+    async fn create_vp8_opus_video(path: &Path, dimensions: &str, video_seconds: u32) {
+        let output = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc=size={dimensions}:rate=10:duration={video_seconds}"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=10",
+                "-c:v",
+                "libvpx",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "libopus",
+            ])
+            .arg(path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Failed to create VP8/Opus fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_save_clip_transcode_rejects_interval_after_video_ends() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let video_path = temp_dir.path().join("short_video_long_audio.webm");
+        let output_path = temp_dir.path().join("clip.mp4");
+        create_vp8_opus_video(&video_path, "160x120", 2).await;
+
+        // VP8 cannot be copied into MP4, so this exercises the transcode
+        // fallback. Audio is still present at 6–10s, but video ended at 2s.
+        let error = Clipper::new(2.0, 2.0)
+            .save_clip(&video_path, 6.0, 10.0, &output_path)
+            .await
+            .expect_err("an audio-only transcode must not be saved as a highlight");
+
+        assert!(
+            error
+                .to_string()
+                .contains("did not produce a valid video clip"),
+            "Unexpected error: {error}"
+        );
+        assert!(!output_path.exists(), "invalid transcode must be removed");
+    }
+
+    #[tokio::test]
+    async fn test_save_clip_transcode_pads_odd_dimensions() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let video_path = temp_dir.path().join("odd_dimensions.webm");
+        let output_path = temp_dir.path().join("clip.mp4");
+        create_vp8_opus_video(&video_path, "161x121", 3).await;
+
+        let result = Clipper::new(1.0, 1.0)
+            .save_clip(&video_path, 0.5, 2.5, &output_path)
+            .await
+            .expect("odd dimensions must be padded before H.264 encoding");
+        assert!(result.success);
+
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,pix_fmt",
+                "-of",
+                "json",
+            ])
+            .arg(&output_path)
+            .output()
+            .await
+            .unwrap();
+        assert!(probe.status.success());
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let video = &metadata["streams"][0];
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 162);
+        assert_eq!(video["height"], 122);
+        assert_eq!(video["pix_fmt"], "yuv420p");
     }
 
     #[tokio::test]

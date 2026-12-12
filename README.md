@@ -90,6 +90,9 @@ npm run tauri build
 3. Press `C` to save a clip at current position
 4. Use arrow keys to seek (±5s, or ±1s with Shift)
 
+For tiled windows and display scaling on Omarchy Linux, see the
+[Hyprland guide](docs/LINUX_HYPRLAND.md).
+
 ## Architecture
 
 The app follows a three-layer architecture:
@@ -98,7 +101,7 @@ The app follows a three-layer architecture:
 2. **Tauri IPC**: Type-safe command interface
 3. **Svelte Frontend**: UI rendering, HTML5 video playback, user input
 
-Video playback uses the HTML5 `<video>` element backed by a local HTTP server (`VideoServer` on `127.0.0.1`) across all platforms for reliable range-request seeking. Web-compatible formats (MP4, M4V, WebM, Ogg, OGV) stream directly. Non-web formats (MKV, AVI, TS, MOV) are automatically converted to MP4 using FFmpeg, with real-time progress tracking. Converted files are cached for faster re-opening and pruned automatically after 7 days.
+Video playback uses the HTML5 `<video>` element backed by a local HTTP server (`VideoServer` on `127.0.0.1`) across all platforms for reliable range-request seeking. MP4, M4V, WebM, Ogg, and OGV stream directly when their video and audio codecs are compatible. Files with unsupported codecs, as well as other containers (MKV, AVI, TS, MOV), are automatically converted to MP4 using FFmpeg, with real-time progress tracking. Converted files are cached for faster re-opening and pruned automatically after 7 days.
 
 ## FFmpeg Sidecar
 
@@ -118,7 +121,7 @@ FFmpeg and ffprobe are bundled as sidecar executables in release builds, so user
 
 ## Supported Video Formats
 
-**Direct playback (no conversion):**
+**Direct playback when the codecs are compatible:**
 - MP4, M4V
 - WebM
 - Ogg, OGV
@@ -129,7 +132,7 @@ FFmpeg and ffprobe are bundled as sidecar executables in release builds, so user
 - TS
 - MOV
 
-Conversion uses stream copy (fast, lossless) when possible, falling back to transcode (slower, high quality) when needed.
+Files in a direct-playback container also undergo conversion if their codecs are unsupported (for example, MPEG-4 Part 2 video in an MP4 file). Conversion uses stream copy (fast, lossless) when possible, falling back to transcode (slower, high quality) when needed.
 
 ## License
 

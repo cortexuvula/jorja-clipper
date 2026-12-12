@@ -9,7 +9,7 @@ use tokio::time::Duration;
 
 use crate::error::{ffmpeg_not_found_error, AppError, AppResult};
 
-/// Web-compatible video formats (can be played directly in HTML5 video)
+/// Containers that may support direct HTML5 playback, depending on their codecs.
 const WEB_FORMATS: &[&str] = &["mp4", "webm", "ogg", "ogv", "m4v"];
 
 /// Maximum number of stderr bytes retained from FFmpeg for error reporting.
@@ -84,7 +84,7 @@ fn unique_temp_output_path(output_path: &Path) -> AppResult<PathBuf> {
     Ok(parent.join(format!(".{}.{}.{}.converting.tmp", file_name, pid, seq)))
 }
 
-/// Parsed primary stream info returned by `ffprobe` for stream-copy eligibility.
+/// Parsed primary stream info returned by `ffprobe` for playback and stream-copy eligibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StreamProbe {
     video_codec: Option<String>,
@@ -93,12 +93,33 @@ struct StreamProbe {
 }
 
 impl StreamProbe {
-    /// Returns true only when the primary video stream is web-compatible
-    /// H.264 (`yuv420p`) and the optional primary audio stream is AAC or MP3.
+    fn is_direct_playback_compatible(&self, extension: &str) -> bool {
+        let video = (self.video_codec.as_deref(), self.video_pix_fmt.as_deref());
+        match extension {
+            "mp4" | "m4v" => self.is_web_stream_copy_compatible(),
+            "webm" => {
+                let video_ok = matches!(
+                    video,
+                    (Some("vp8"), Some("yuv420p"))
+                        | (Some("vp9" | "av1"), Some("yuv420p" | "yuv420p10le"))
+                );
+                video_ok && matches!(self.audio_codec.as_deref(), None | Some("vorbis" | "opus"))
+            }
+            "ogg" | "ogv" => {
+                matches!(video, (Some("theora"), Some("yuv420p")))
+                    && matches!(self.audio_codec.as_deref(), None | Some("vorbis" | "opus"))
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns true only when the primary video stream is 8-bit 4:2:0 H.264
+    /// and the optional primary audio stream is AAC or MP3. FFprobe reports
+    /// full-range 4:2:0 as `yuvj420p`; it uses the same supported H.264 profile.
     fn is_web_stream_copy_compatible(&self) -> bool {
         let video_ok = matches!(
             (self.video_codec.as_deref(), self.video_pix_fmt.as_deref()),
-            (Some("h264"), Some("yuv420p"))
+            (Some("h264"), Some("yuv420p" | "yuvj420p"))
         );
         let audio_ok = match self.audio_codec.as_deref() {
             None => true,
@@ -184,12 +205,30 @@ pub enum ConversionStatus {
 pub struct Converter;
 
 impl Converter {
-    /// Check if a file format is web-compatible
+    /// Check whether a container may support direct playback. This does not
+    /// inspect its codecs; use `can_play_directly` before skipping conversion.
     pub fn is_web_compatible(path: &Path) -> bool {
         path.extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| WEB_FORMATS.contains(&ext.to_ascii_lowercase().as_str()))
             .unwrap_or(false)
+    }
+
+    /// Check the container and primary video/audio streams before direct playback.
+    /// A familiar extension alone does not guarantee that the webview can decode
+    /// its contents (for example, MPEG-4 Part 2 video in an MP4 container).
+    pub async fn can_play_directly(path: &Path) -> AppResult<bool> {
+        if !Self::is_web_compatible(path) {
+            return Ok(false);
+        }
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        Ok(Self::probe_streams(path)
+            .await?
+            .is_direct_playback_compatible(&extension))
     }
 
     /// Convert a video file to MP4 format.
@@ -612,7 +651,7 @@ impl Converter {
         .await
     }
 
-    /// Convert using transcode (slower but universally web-compatible)
+    /// Convert using transcode, padding odd dimensions for H.264 4:2:0 output.
     async fn convert_with_transcode(
         input_path: &Path,
         output_path: &Path,
@@ -623,8 +662,26 @@ impl Converter {
             input_path,
             output_path,
             &[
-                "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-c:v", "libx264", "-pix_fmt",
-                "yuv420p", "-preset", "fast", "-crf", "23", "-c:a", "aac", "-b:a", "128k",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-sn",
+                "-dn",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-preset",
+                "fast",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
             ],
             duration,
             progress_tx,
@@ -776,6 +833,163 @@ impl Converter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn write_video_fixture(path: &Path, args: &[&str]) {
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .arg(path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Failed to create {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mpeg4_mp4_requires_conversion() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let input = temp_dir.path().join("mpeg4.mp4");
+        write_video_fixture(
+            &input,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=10:duration=1",
+                "-c:v",
+                "mpeg4",
+            ],
+        )
+        .await;
+
+        assert!(Converter::is_web_compatible(&input));
+        assert!(!Converter::can_play_directly(&input).await.unwrap());
+        let (tx, _rx) = mpsc::channel(100);
+        let output = Converter::convert_to_mp4(&input, temp_dir.path(), tx)
+            .await
+            .unwrap();
+        assert!(Converter::can_play_directly(&output).await.unwrap());
+        let probe = Converter::probe_streams(&output).await.unwrap();
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.video_pix_fmt.as_deref(), Some("yuv420p"));
+        assert!((0.9..=1.1).contains(&Converter::get_duration(&output).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn test_direct_playback_preserves_h264_and_webm_with_audio() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        for (extension, video_codec, audio_codec) in
+            [("mp4", "libx264", "aac"), ("webm", "libvpx", "libopus")]
+        {
+            let input = temp_dir.path().join(format!("compatible.{}", extension));
+            write_video_fixture(
+                &input,
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x120:rate=10:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-c:v",
+                    video_codec,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    audio_codec,
+                ],
+            )
+            .await;
+            assert!(
+                Converter::can_play_directly(&input).await.unwrap(),
+                "{} should retain direct playback",
+                input.display()
+            );
+            if extension == "mp4" {
+                let m4v = temp_dir.path().join("compatible.M4V");
+                std::fs::copy(&input, &m4v).unwrap();
+                assert!(Converter::can_play_directly(&m4v).await.unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn test_direct_playback_rejects_incompatible_stream_combinations() {
+        let mut probe = StreamProbe {
+            video_codec: Some("vp9".to_string()),
+            video_pix_fmt: Some("yuv420p10le".to_string()),
+            audio_codec: Some("opus".to_string()),
+        };
+        assert!(probe.is_direct_playback_compatible("webm"));
+        assert!(!probe.is_direct_playback_compatible("mp4"));
+        probe.video_codec = Some("av1".to_string());
+        assert!(probe.is_direct_playback_compatible("webm"));
+        probe.video_pix_fmt = Some("yuv444p".to_string());
+        assert!(!probe.is_direct_playback_compatible("webm"));
+        probe.video_codec = Some("theora".to_string());
+        probe.video_pix_fmt = Some("yuv420p".to_string());
+        probe.audio_codec = Some("vorbis".to_string());
+        assert!(probe.is_direct_playback_compatible("ogg"));
+        assert!(probe.is_direct_playback_compatible("ogv"));
+        probe.audio_codec = Some("ac3".to_string());
+        assert!(!probe.is_direct_playback_compatible("ogg"));
+        probe.video_codec = Some("h264".to_string());
+        assert!(!probe.is_direct_playback_compatible("mp4"));
+        probe.audio_codec = None;
+        assert!(probe.is_direct_playback_compatible("mp4"));
+        probe.video_codec = None;
+        assert!(!probe.is_direct_playback_compatible("mp4"));
+    }
+
+    #[tokio::test]
+    async fn test_convert_odd_dimensions_pads_to_even_size() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let input = temp_dir.path().join("odd-sized.avi");
+        write_video_fixture(
+            &input,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=321x241:rate=10:duration=1",
+                "-c:v",
+                "mjpeg",
+                "-pix_fmt",
+                "yuvj444p",
+            ],
+        )
+        .await;
+        let (tx, _rx) = mpsc::channel(100);
+        let output = Converter::convert_to_mp4(&input, temp_dir.path(), tx)
+            .await
+            .unwrap();
+        assert!(Converter::can_play_directly(&output).await.unwrap());
+        let probe = Command::new(crate::util::resolve_binary("ffprobe"))
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&output)
+            .output()
+            .await
+            .unwrap();
+        assert!(probe.status.success());
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "322,242");
+        assert!((0.9..=1.1).contains(&Converter::get_duration(&output).await.unwrap()));
+    }
 
     #[test]
     fn test_is_web_compatible_mp4() {
@@ -996,6 +1210,12 @@ mod tests {
             "[STREAM]\ncodec_name=h264\ncodec_type=video\npix_fmt=yuv420p\n[/STREAM]\n",
         );
         assert!(video_only.is_web_stream_copy_compatible());
+
+        let full_range = StreamProbe::parse_ffprobe_output(
+            "[STREAM]\ncodec_name=h264\ncodec_type=video\npix_fmt=yuvj420p\n[/STREAM]\n",
+        );
+        assert!(full_range.is_web_stream_copy_compatible());
+        assert!(full_range.is_direct_playback_compatible("mp4"));
 
         let hevc = StreamProbe::parse_ffprobe_output(
             "[STREAM]\ncodec_name=hevc\ncodec_type=video\npix_fmt=yuv420p\n[/STREAM]\n",
@@ -1770,6 +1990,7 @@ mod tests {
             panic!("Failed to create WebM test video");
         }
 
+        assert!(Converter::can_play_directly(&input_path).await.unwrap());
         let (tx, _rx) = mpsc::channel(100);
         let result = Converter::convert_to_mp4(&input_path, &output_dir, tx).await;
         assert!(
@@ -1811,6 +2032,7 @@ mod tests {
             return;
         }
 
+        assert!(Converter::can_play_directly(&input_path).await.unwrap());
         let (tx, _rx) = mpsc::channel(100);
         let result = Converter::convert_to_mp4(&input_path, &output_dir, tx).await;
         assert!(

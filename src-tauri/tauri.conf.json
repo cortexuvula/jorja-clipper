@@ -1,6 +1,6 @@
 {
   "productName": "Jorja Clipper",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "identifier": "com.jorja.clipper",
   "build": {
     "frontendDist": "../dist",
@@ -14,6 +14,7 @@
         "title": "Jorja Clipper",
         "width": 1200,
         "height": 700,
+        "preventOverflow": true,
         "resizable": true,
         "fullscreen": false
       }

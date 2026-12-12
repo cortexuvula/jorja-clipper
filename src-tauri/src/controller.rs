@@ -39,8 +39,8 @@ pub struct Controller {
     /// Monotonic generation counter incremented on every `open_video` call so
     /// stale conversions cannot overwrite a newer opened video in Phase 3.
     pub open_generation: u64,
-    /// Abort handle for any currently running conversion task so a newer
-    /// `open_video` call cancels stale conversion work immediately.
+    /// Abort handle for current media probing/conversion so a newer
+    /// `open_video` call cancels stale work immediately.
     pub active_conversion_abort: Option<AbortHandle>,
 }
 
@@ -221,11 +221,8 @@ impl Controller {
         if let Some(video_path) = self.current_video.clone() {
             let valid_clips = self.fetch_clips_for_video(&video_path)?;
 
-            // NOTE: clip numbering is NOT derived from clip_count. It is
-            // derived from the highest existing clip file on disk in
-            // Clipper::next_clip_number, so deleting clips never causes the
-            // next clip to reuse a number and overwrite an existing file.
-            // We still mirror the current count here for diagnostics only.
+            // Numbering uses existing files and reserved paths in history, not
+            // clip_count. This count is only used for diagnostics.
             self.clip_count = valid_clips.len() as i32;
 
             Ok(valid_clips)
