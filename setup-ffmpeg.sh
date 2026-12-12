@@ -30,24 +30,24 @@ trap 'if [ -n "${TEMP_DIR:-}" ]; then rm -rf "${TEMP_DIR:-}"; fi' EXIT
 #   4. Pass --require-checksums in CI/release builds to fail on missing hashes.
 #
 # Note: When a FFMPEG_SHA256_* value is set, verification is always strictly enforced.
-FFMPEG_VERSION_PIN="${FFMPEG_VERSION_PIN:-latest-release}"
+FFMPEG_VERSION_PIN="${FFMPEG_VERSION_PIN:-9.1}"
 
-FFMPEG_MACOS_ARM64_URL="${FFMPEG_MACOS_ARM64_URL:-https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip}"
-FFPROBE_MACOS_ARM64_URL="${FFPROBE_MACOS_ARM64_URL:-https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip}"
-FFMPEG_MACOS_X86_64_URL="${FFMPEG_MACOS_X86_64_URL:-https://evermeet.cx/ffmpeg/get/zip}"
-FFPROBE_MACOS_X86_64_URL="${FFPROBE_MACOS_X86_64_URL:-https://evermeet.cx/ffmpeg/get/ffprobe/zip}"
-FFMPEG_LINUX_X86_64_URL="${FFMPEG_LINUX_X86_64_URL:-https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz}"
-FFMPEG_LINUX_ARM64_URL="${FFMPEG_LINUX_ARM64_URL:-https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz}"
-FFMPEG_WINDOWS_X86_64_URL="${FFMPEG_WINDOWS_X86_64_URL:-https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip}"
+FFMPEG_MACOS_ARM64_URL="${FFMPEG_MACOS_ARM64_URL:-https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip}"
+FFPROBE_MACOS_ARM64_URL="${FFPROBE_MACOS_ARM64_URL:-https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffprobe.zip}"
+FFMPEG_MACOS_X86_64_URL="${FFMPEG_MACOS_X86_64_URL:-https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip}"
+FFPROBE_MACOS_X86_64_URL="${FFPROBE_MACOS_X86_64_URL:-https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffprobe.zip}"
+FFMPEG_LINUX_X86_64_URL="${FFMPEG_LINUX_X86_64_URL:-https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz}"
+FFMPEG_LINUX_ARM64_URL="${FFMPEG_LINUX_ARM64_URL:-https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linuxarm64-gpl-9.1.tar.xz}"
+FFMPEG_WINDOWS_X86_64_URL="${FFMPEG_WINDOWS_X86_64_URL:-https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip}"
 
-# Optional/pinned SHA-256 digests (64 lowercase hex chars). Override via env or pin here.
-FFMPEG_SHA256_MACOS_ARM64_FFMPEG="${FFMPEG_SHA256_MACOS_ARM64_FFMPEG:-}"
-FFMPEG_SHA256_MACOS_ARM64_FFPROBE="${FFMPEG_SHA256_MACOS_ARM64_FFPROBE:-}"
-FFMPEG_SHA256_MACOS_X86_64_FFMPEG="${FFMPEG_SHA256_MACOS_X86_64_FFMPEG:-}"
-FFMPEG_SHA256_MACOS_X86_64_FFPROBE="${FFMPEG_SHA256_MACOS_X86_64_FFPROBE:-}"
-FFMPEG_SHA256_LINUX_X86_64="${FFMPEG_SHA256_LINUX_X86_64:-}"
-FFMPEG_SHA256_LINUX_ARM64="${FFMPEG_SHA256_LINUX_ARM64:-}"
-FFMPEG_SHA256_WINDOWS_X86_64="${FFMPEG_SHA256_WINDOWS_X86_64:-}"
+# Pinned SHA-256 digests (64 lowercase hex chars). Override via env if changing URLs.
+FFMPEG_SHA256_MACOS_ARM64_FFMPEG="${FFMPEG_SHA256_MACOS_ARM64_FFMPEG:-1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1}"
+FFMPEG_SHA256_MACOS_ARM64_FFPROBE="${FFMPEG_SHA256_MACOS_ARM64_FFPROBE:-6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd}"
+FFMPEG_SHA256_MACOS_X86_64_FFMPEG="${FFMPEG_SHA256_MACOS_X86_64_FFMPEG:-35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e}"
+FFMPEG_SHA256_MACOS_X86_64_FFPROBE="${FFMPEG_SHA256_MACOS_X86_64_FFPROBE:-41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad}"
+FFMPEG_SHA256_LINUX_X86_64="${FFMPEG_SHA256_LINUX_X86_64:-1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173}"
+FFMPEG_SHA256_LINUX_ARM64="${FFMPEG_SHA256_LINUX_ARM64:-4d1269102e02fc809d6564c8c914b955e8210c7cda4a0ae6abaa8601a6388c0f}"
+FFMPEG_SHA256_WINDOWS_X86_64="${FFMPEG_SHA256_WINDOWS_X86_64:-9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14}"
 
 usage() {
     cat <<'EOF'
@@ -127,7 +127,7 @@ clean_binaries() {
 download_file() {
     local url="$1"
     local dest="$2"
-    curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$dest"
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 30 --retry 3 --retry-delay 5 --retry-all-errors "$url" -o "$dest"
 }
 
 compute_sha256() {
@@ -271,7 +271,7 @@ download_macos() {
             ffprobe_sha="$FFMPEG_SHA256_MACOS_X86_64_FFPROBE"
             ffmpeg_env="FFMPEG_SHA256_MACOS_X86_64_FFMPEG"
             ffprobe_env="FFMPEG_SHA256_MACOS_X86_64_FFPROBE"
-            source_label="evermeet.cx (x86_64)"
+            source_label="ffmpeg.martin-riedl.de (x86_64)"
             ;;
         *)
             echo "✗ Error: Unsupported macOS architecture: $arch" >&2
@@ -357,7 +357,7 @@ download_linux() {
             return 0
         fi
     else
-        echo "Downloading Linux $arch_label static binaries from johnvansickle.com (pin: $FFMPEG_VERSION_PIN)..."
+        echo "Downloading Linux $arch_label static binaries from BtbN/FFmpeg-Builds (pin: $FFMPEG_VERSION_PIN)..."
     fi
 
     TEMP_DIR="$(mktemp -d)"
@@ -394,7 +394,7 @@ download_windows() {
             return 0
         fi
     else
-        echo "Downloading Windows x86_64 binaries from gyan.dev (pin: $FFMPEG_VERSION_PIN)..."
+        echo "Downloading Windows x86_64 binaries from BtbN/FFmpeg-Builds (pin: $FFMPEG_VERSION_PIN)..."
     fi
 
     TEMP_DIR="$(mktemp -d)"

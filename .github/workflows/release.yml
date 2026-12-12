@@ -106,7 +106,7 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Download FFmpeg sidecar binaries
-        run: ./setup-ffmpeg.sh --clean --force
+        run: ./setup-ffmpeg.sh --clean --force --require-checksums
 
       - name: Build app bundle
         # AppImage bundling requires FUSE which is unavailable in GitHub
@@ -154,7 +154,7 @@ jobs:
           p12-password: ${{ secrets.MACOS_CERTIFICATE_P12_PASSWORD }}
 
       - name: Download FFmpeg sidecar binaries (arm64 + x86_64)
-        run: ./setup-ffmpeg.sh --clean --macos-universal --force
+        run: ./setup-ffmpeg.sh --clean --macos-universal --force --require-checksums
 
       - name: Sign FFmpeg sidecar binaries
         env:
@@ -215,7 +215,7 @@ jobs:
 
       - name: Download FFmpeg sidecar binaries
         shell: bash
-        run: ./setup-ffmpeg.sh --clean --force
+        run: ./setup-ffmpeg.sh --clean --force --require-checksums
 
       - name: Build app bundle
         run: npx tauri build
