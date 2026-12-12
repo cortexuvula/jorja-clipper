@@ -22,6 +22,9 @@ pub enum AppError {
     #[error("Storage error: {0}")]
     Storage(String),
 
+    #[error("Validation error: {0}")]
+    Validation(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -74,6 +77,12 @@ mod tests {
         let storage_err = AppError::Storage("db error".to_string());
         assert_eq!(storage_err.to_string(), "Storage error: db error");
 
+        let validation_err = AppError::Validation("invalid input".to_string());
+        assert_eq!(
+            validation_err.to_string(),
+            "Validation error: invalid input"
+        );
+
         let no_video_err = AppError::NoVideoLoaded;
         assert_eq!(no_video_err.to_string(), "No video loaded");
 
@@ -118,6 +127,7 @@ mod tests {
             AppError::Ffmpeg("ffmpeg error".to_string()),
             AppError::Clip("clip error".to_string()),
             AppError::Storage("storage error".to_string()),
+            AppError::Validation("validation error".to_string()),
             AppError::NoVideoLoaded,
             AppError::ClipInProgress,
         ];
@@ -164,6 +174,7 @@ mod tests {
             AppError::Ffmpeg("ffmpeg".to_string()),
             AppError::Clip("clip".to_string()),
             AppError::Storage("storage".to_string()),
+            AppError::Validation("validation".to_string()),
             AppError::NoVideoLoaded,
             AppError::ClipInProgress,
         ];
@@ -226,7 +237,8 @@ mod tests {
             AppError::Ffmpeg("test".to_string()),
             AppError::Clip("test".to_string()),
             AppError::Storage("test".to_string()),
-            AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "test")),
+            AppError::Validation("test".to_string()),
+            AppError::Io(std::io::Error::other("test")),
             AppError::NoVideoLoaded,
             AppError::ClipInProgress,
         ];
@@ -296,6 +308,10 @@ mod tests {
             (AppError::Ffmpeg("test".to_string()), "FFmpeg error: test"),
             (AppError::Clip("test".to_string()), "Clip error: test"),
             (AppError::Storage("test".to_string()), "Storage error: test"),
+            (
+                AppError::Validation("test".to_string()),
+                "Validation error: test",
+            ),
             (AppError::NoVideoLoaded, "No video loaded"),
             (AppError::ClipInProgress, "Clip already in progress"),
         ];

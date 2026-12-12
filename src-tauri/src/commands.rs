@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tauri::{Emitter, State};
 use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinHandle;
 use tokio::time::Duration;
 
 use crate::clipper::{ClipResult, Clipper};
@@ -10,84 +11,47 @@ use crate::controller::Controller;
 use crate::converter::{ConversionStatus, Converter};
 use crate::settings::Settings;
 use crate::storage::Clip;
+use crate::video_server::VideoServer;
 
-/// Response from opening a video, includes path to play and metadata
+const CONVERSION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+const CLIP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Response from opening a video, including playback path, authenticated stream
+/// URL, and probed metadata.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OpenVideoResponse {
     /// Path to the video file to play (may be converted)
     pub play_path: String,
-    /// Original source path (for clipping)
+    /// Original canonicalized source path (for clipping and clip history)
     pub source_path: String,
+    /// Ready authenticated local HTTP URL from `VideoServer`
+    pub stream_url: String,
     /// Video duration in seconds
     pub duration: f64,
     /// Whether conversion was performed
     pub converted: bool,
 }
 
-/// RAII guard that ensures `is_clipping` is reset even on early returns.
-///
-/// This prevents the clip flag from getting permanently stuck if Phase 1
-/// or Phase 2 of `save_clip` returns an error before Phase 3 runs.
-struct ClippingGuard<'a> {
-    ctrl: &'a mut Controller,
+/// Wrapper around a `tokio::task::JoinHandle` that aborts the spawned task on
+/// drop. Prevents orphaned FFmpeg tasks when a command future is cancelled or
+/// times out.
+struct AbortOnDrop<T> {
+    handle: JoinHandle<T>,
 }
 
-impl Drop for ClippingGuard<'_> {
+impl<T> AbortOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self { handle }
+    }
+
+    fn abort_handle(&self) -> tokio::task::AbortHandle {
+        self.handle.abort_handle()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
-        self.ctrl.is_clipping = false;
-    }
-}
-
-#[cfg(test)]
-mod clipping_guard_tests {
-    use super::*;
-    use crate::clipper::Clipper;
-    use crate::settings::Settings;
-    use crate::storage::ClipStore;
-    use tempfile::TempDir;
-
-    fn create_test_controller() -> Controller {
-        let temp_dir = TempDir::new().unwrap();
-        Controller {
-            clipper: Clipper::new(5.0, 5.0),
-            settings: Settings::default(),
-            store: ClipStore::new().unwrap(),
-            current_video: None,
-            clip_count: 0,
-            is_clipping: true,
-            clips_dir: temp_dir.path().to_path_buf(),
-            last_play_path: None,
-        }
-    }
-
-    #[test]
-    fn test_clipping_guard_resets_flag_on_drop() {
-        let mut controller = create_test_controller();
-        assert!(controller.is_clipping);
-
-        {
-            let _guard = ClippingGuard {
-                ctrl: &mut controller,
-            };
-            // Guard is active - can't access controller while borrowed
-        } // Guard drops here
-
-        // Flag should be reset
-        assert!(!controller.is_clipping);
-    }
-
-    #[test]
-    fn test_clipping_guard_resets_flag_on_early_return() {
-        let mut controller = create_test_controller();
-
-        fn early_return(ctrl: &mut Controller) -> Result<(), String> {
-            let _guard = ClippingGuard { ctrl };
-            return Err("early return".to_string());
-        }
-
-        let result = early_return(&mut controller);
-        assert!(result.is_err());
-        assert!(!controller.is_clipping);
+        self.handle.abort();
     }
 }
 
@@ -95,77 +59,171 @@ mod clipping_guard_tests {
 ///
 /// The caller provides a `progress_tx` channel so conversion progress events
 /// are forwarded to whichever consumer wires them up (e.g. Tauri events in
-/// the `open_video` command, or a drained channel in tests).
+/// the `open_video` command, or a channel in tests).
 pub async fn open_video_logic(
     controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
     path: PathBuf,
     progress_tx: mpsc::Sender<ConversionStatus>,
 ) -> Result<OpenVideoResponse, String> {
-    // Check file exists before any work
+    open_video_logic_with_timeout(
+        controller,
+        video_server,
+        path,
+        progress_tx,
+        CONVERSION_TIMEOUT,
+    )
+    .await
+}
+
+async fn open_video_logic_with_timeout(
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
+    path: PathBuf,
+    progress_tx: mpsc::Sender<ConversionStatus>,
+    conversion_timeout: Duration,
+) -> Result<OpenVideoResponse, String> {
+    // Check file exists and is a regular file before any work
     if !path.exists() {
         return Err(format!("Video file does not exist: {}", path.display()));
     }
+    if !path.is_file() {
+        return Err(format!("Path is not a file: {}", path.display()));
+    }
 
-    let source_path = path.clone();
+    // Canonicalize so symlinks/relative paths share consistent SQLite history keys
+    let source_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
 
-    // Phase 1: Quick check (hold lock briefly)
-    let (needs_conversion, clips_dir) = {
-        let ctrl = controller.lock().await;
-        let needs = !Converter::is_web_compatible(&path);
-        (needs, ctrl.clips_dir.clone())
+    // Phase 1: Quick check, generation bump, and cancel any prior conversion
+    let (generation, needs_conversion, clips_dir) = {
+        let mut ctrl = controller.lock().await;
+        ctrl.open_generation = ctrl.open_generation.wrapping_add(1);
+        let generation = ctrl.open_generation;
+        if let Some(prev_abort) = ctrl.active_conversion_abort.take() {
+            prev_abort.abort();
+        }
+        let needs = !Converter::is_web_compatible(&source_path);
+        (generation, needs, ctrl.clips_dir.clone())
     }; // Lock released here
 
-    // Phase 2: Conversion (no lock held — other commands can proceed)
+    // Phase 2: Conversion + duration probing (no lock held — other commands can proceed)
     let (play_path, converted) = if !needs_conversion {
-        (path.clone(), false)
+        drop(progress_tx);
+        (source_path.clone(), false)
     } else {
-        let converted_path = tokio::time::timeout(
-            Duration::from_secs(4 * 60 * 60), // 4 hour max
-            Converter::convert_to_mp4(&path, &clips_dir, progress_tx),
-        )
-        .await
-        .map_err(|_| "Conversion timed out after 4 hours".to_string())?
-        .map_err(|e| e.to_string())?;
+        let timeout_tx = progress_tx.clone();
+        let source_for_task = source_path.clone();
+        let mut conv_task = AbortOnDrop::new(tokio::task::spawn(async move {
+            Converter::convert_to_mp4(&source_for_task, &clips_dir, progress_tx).await
+        }));
 
+        // Register abort handle unless a newer open_video already superseded us
+        {
+            let mut ctrl = controller.lock().await;
+            if ctrl.open_generation != generation {
+                drop(conv_task);
+                drop(timeout_tx);
+                return Err("Video open superseded by newer request".to_string());
+            }
+            ctrl.active_conversion_abort = Some(conv_task.abort_handle());
+        }
+
+        let converted_path =
+            match tokio::time::timeout(conversion_timeout, &mut conv_task.handle).await {
+                Ok(Ok(Ok(converted_path))) => converted_path,
+                Ok(Ok(Err(e))) => {
+                    clear_conversion_abort_if_current(&controller, generation).await;
+                    drop(timeout_tx);
+                    return Err(e.to_string());
+                }
+                Ok(Err(join_err)) => {
+                    clear_conversion_abort_if_current(&controller, generation).await;
+                    if join_err.is_cancelled() {
+                        drop(timeout_tx);
+                        return Err("Video open superseded by newer request".to_string());
+                    }
+                    let msg = format!("Video conversion panicked: {:?}", join_err.into_panic());
+                    let _ = timeout_tx.send(ConversionStatus::Failed(msg.clone())).await;
+                    drop(timeout_tx);
+                    return Err(msg);
+                }
+                Err(_) => {
+                    // Abort conversion task immediately so FFmpeg is killed via kill_on_drop
+                    drop(conv_task);
+                    clear_conversion_abort_if_current(&controller, generation).await;
+                    let msg = "Conversion timed out after 4 hours".to_string();
+                    let _ = timeout_tx.send(ConversionStatus::Failed(msg.clone())).await;
+                    drop(timeout_tx);
+                    return Err(msg);
+                }
+            };
+
+        drop(timeout_tx);
         (converted_path, true)
     };
 
-    // Phase 3: Finalize (re-acquire lock)
-    let mut ctrl = controller.lock().await;
-    ctrl.current_video = Some(source_path.clone());
-    // Record the file being played so the background cleanup task never
-    // deletes the converted MP4 out from under the player.
-    ctrl.last_play_path = Some(play_path.clone());
-    // Probe the file we'll actually play. For non-web inputs the source can be
-    // a container ffprobe reads inconsistently (which is often *why* conversion
-    // was triggered); probing the freshly converted MP4 avoids spurious
-    // "Failed to get video duration" errors after a successful conversion.
+    // Probe the file we'll actually play in Phase 2 (with NO controller lock held).
+    // For non-web inputs the source can be a container ffprobe reads inconsistently;
+    // probing the freshly converted MP4 avoids spurious duration errors.
     let probe_path = if converted { &play_path } else { &source_path };
     let duration = Converter::get_duration(probe_path)
         .await
         .map_err(|e| e.to_string())?;
-    ctrl.get_clips().map_err(|e| e.to_string())?;
+
+    // Phase 3: Validate generation, load clips, and start VideoServer BEFORE
+    // mutating Controller state so any Phase 3 failure leaves state intact.
+    let mut ctrl = controller.lock().await;
+    if ctrl.open_generation != generation {
+        return Err("Video open superseded by newer request".to_string());
+    }
+
+    let clips = ctrl
+        .fetch_clips_for_video(&source_path)
+        .map_err(|e| e.to_string())?;
+
+    let stream_url = {
+        let mut server = video_server.lock().await;
+        server.start_with_url(play_path.clone())?
+    };
+
+    // Commit state atomically only after every fallible step succeeded
+    ctrl.current_video = Some(source_path.clone());
+    // Record the file being played so the background cleanup task never
+    // deletes the converted MP4 out from under the player.
+    ctrl.last_play_path = Some(play_path.clone());
+    ctrl.clip_count = clips.len() as i32;
+    ctrl.active_conversion_abort = None;
 
     Ok(OpenVideoResponse {
         play_path: play_path.to_string_lossy().to_string(),
         source_path: source_path.to_string_lossy().to_string(),
+        stream_url,
         duration,
         converted,
     })
 }
 
+async fn clear_conversion_abort_if_current(controller: &Arc<Mutex<Controller>>, generation: u64) {
+    let mut ctrl = controller.lock().await;
+    if ctrl.open_generation == generation {
+        ctrl.active_conversion_abort = None;
+    }
+}
+
 /// Open a video file, converting if necessary for web playback.
 ///
 /// Uses a 3-phase approach to avoid holding the controller lock during conversion:
-/// 1. Quick check (hold lock briefly to check format compatibility)
-/// 2. Conversion (no lock held — can take minutes to hours)
-/// 3. Finalize (re-acquire lock to set current_video and load clips)
+/// 1. Quick check (hold lock briefly to bump generation and check compatibility)
+/// 2. Conversion + duration probe (no lock held — can take minutes to hours)
+/// 3. Finalize (re-acquire lock, verify generation, start `VideoServer`, commit)
 ///
-/// Emits progress events to the frontend during conversion.
+/// Emits progress events to the frontend during conversion and awaits event
+/// draining before returning so no stray events race after playback begins.
 #[tauri::command]
 pub async fn open_video(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
     path: String,
 ) -> Result<OpenVideoResponse, String> {
     let path = PathBuf::from(&path);
@@ -175,111 +233,121 @@ pub async fn open_video(
 
     // Spawn task to forward progress to frontend via Tauri events
     let app_clone = app.clone();
-    tokio::spawn(async move {
+    let forwarder = tokio::spawn(async move {
         while let Some(status) = progress_rx.recv().await {
             match status {
                 ConversionStatus::Started { duration } => {
-                    let _ = app_clone.emit("conversion-started", duration);
+                    if let Err(e) = app_clone.emit("conversion-started", duration) {
+                        eprintln!("[commands] Failed to emit conversion-started: {}", e);
+                    }
                 }
                 ConversionStatus::Progress(percent) => {
-                    let _ = app_clone.emit("conversion-progress", percent);
+                    if let Err(e) = app_clone.emit("conversion-progress", percent) {
+                        eprintln!("[commands] Failed to emit conversion-progress: {}", e);
+                    }
                 }
                 ConversionStatus::Completed { output_path } => {
-                    let _ = app_clone.emit(
+                    if let Err(e) = app_clone.emit(
                         "conversion-completed",
                         output_path.to_string_lossy().to_string(),
-                    );
+                    ) {
+                        eprintln!("[commands] Failed to emit conversion-completed: {}", e);
+                    }
                 }
                 ConversionStatus::Failed(error) => {
-                    let _ = app_clone.emit("conversion-failed", error);
+                    if let Err(e) = app_clone.emit("conversion-failed", error) {
+                        eprintln!("[commands] Failed to emit conversion-failed: {}", e);
+                    }
                 }
                 ConversionStatus::FallbackToTranscode => {
-                    let _ = app_clone.emit("conversion-fallback", ());
+                    if let Err(e) = app_clone.emit("conversion-fallback", ()) {
+                        eprintln!("[commands] Failed to emit conversion-fallback: {}", e);
+                    }
                 }
             }
         }
     });
 
-    // Call the core logic, passing the progress sender so events reach the frontend
-    open_video_logic(state.inner().clone(), path, progress_tx).await
+    // Call the core logic; `progress_tx` is moved in and dropped before it returns,
+    // allowing the forwarder task to drain all queued events and exit cleanly.
+    let result = open_video_logic(
+        state.inner().clone(),
+        video_server.inner().clone(),
+        path,
+        progress_tx,
+    )
+    .await;
+
+    if let Err(e) = forwarder.await {
+        eprintln!("[commands] Conversion event forwarder task panicked: {}", e);
+    }
+
+    result
 }
 
-/// Save a clip at the specified position.
+/// Core logic for saving a clip, separated from Tauri wrapper for testability.
 ///
-/// The frontend provides the current playback position and video duration.
-/// This command uses a 3-phase approach to minimize lock contention:
-/// 1. Quick setup (hold lock briefly to check state and calculate paths)
-/// 2. FFmpeg execution (no lock held - can take seconds)
-/// 3. Update state (re-acquire lock to update storage)
+/// Uses a 3-phase approach to minimize lock contention:
+/// 1. Acquire single-permit `clip_semaphore` (owned RAII permit) + compute paths
+/// 2. Run FFmpeg clip extraction in an `AbortOnDrop` task bounded by `CLIP_TIMEOUT`
+/// 3. Re-acquire lock to persist clip metadata in SQLite
 ///
-/// A RAII guard ensures `is_clipping` is always reset, even on early returns.
-/// Core logic for saving a clip, separated from Tauri wrapper for testability
+/// Because the permit is an owned `OwnedSemaphorePermit` and the FFmpeg task is
+/// wrapped in `AbortOnDrop`, early returns, panics, timeouts, and future
+/// cancellations always release the permit and kill FFmpeg without deadlocking.
 pub async fn save_clip_logic(
     controller: Arc<Mutex<Controller>>,
     current_pos: f64,
     duration: f64,
 ) -> Result<ClipResult, String> {
-    // Phase 1: Quick setup (hold lock briefly)
-    // Inner block scopes the MutexGuard so it's dropped before Phase 2
-    let (clipper, video_path, output_path, start_time, end_time) = {
-        let mut ctrl = controller.lock().await;
+    if !current_pos.is_finite() || !duration.is_finite() || current_pos < 0.0 || duration <= 0.0 {
+        return Err(
+            "Invalid clip position or duration: must be finite with position >= 0 and duration > 0"
+                .to_string(),
+        );
+    }
 
-        if ctrl.is_clipping {
-            return Err("Clip already in progress".to_string());
-        }
+    // Phase 1: Quick setup (hold lock briefly)
+    let (_permit, clipper, video_path, output_path, start_time, end_time) = {
+        let ctrl = controller.lock().await;
+
+        let permit = Arc::clone(&ctrl.clip_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| "Clip already in progress".to_string())?;
 
         let video_path = ctrl
             .current_video
             .clone()
             .ok_or_else(|| "No video loaded".to_string())?;
 
-        ctrl.is_clipping = true;
+        let (start, end) = ctrl.clipper.calculate_times(current_pos, duration);
 
-        // Inner scope for the guard: if anything fails between here and
-        // `mem::forget(guard)`, the guard resets is_clipping on drop.
-        let guard = ClippingGuard { ctrl: &mut ctrl };
-
-        let (start, end) = guard.ctrl.clipper.calculate_times(current_pos, duration);
-
-        // Validate clip has positive duration
-        // guard drops and resets is_clipping on early return
+        // Validate clip has positive duration (permit drops automatically on error)
         Clipper::validate_times(start, end)?;
 
         // Derive the clip number from what's actually on disk, not from
-        // clip_count or DB row count. Those values drop when clips are deleted
-        // (by the user or by get_clips pruning missing files), which would
-        // otherwise reuse a number and silently overwrite an existing clip
-        // file. is_clipping serializes clip creation, so this scan is race-free.
-        let clip_number = guard
-            .ctrl
+        // clip_count or DB row count. The semaphore permit serializes clip
+        // creation, so this scan is race-free.
+        let clip_number = ctrl
             .clipper
-            .next_clip_number(&video_path, guard.ctrl.settings.output_dir.as_deref())
+            .next_clip_number(&video_path, ctrl.settings.output_dir.as_deref())
             .map_err(|e| e.to_string())?;
-        let output = match guard.ctrl.clipper.output_path(
-            &video_path,
-            clip_number,
-            guard.ctrl.settings.output_dir.as_deref(),
-        ) {
-            Ok(p) => p,
-            Err(e) => return Err(e.to_string()), // guard drops, resets is_clipping
-        };
+        let output = ctrl
+            .clipper
+            .output_path(
+                &video_path,
+                clip_number,
+                ctrl.settings.output_dir.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
 
-        let clipper = guard.ctrl.clipper.clone();
+        let clipper = ctrl.clipper.clone();
 
-        // Setup succeeded — prevent the guard from resetting is_clipping.
-        // is_clipping stays true through Phase 2 to prevent concurrent clips.
-        std::mem::forget(guard);
+        (permit, clipper, video_path, output, start, end)
+    }; // MutexGuard dropped here; `_permit` stays held through Phase 2 & 3
 
-        (clipper, video_path, output, start, end)
-    }; // MutexGuard dropped here, but is_clipping stays true
-
-    // Phase 2: FFmpeg execution (no lock held - other commands can proceed)
-    //
-    // Spawn onto a task so that even if ffmpeg/the clipper panics, the JoinError
-    // is converted to an Err and Phase 3 still runs. Without this, a panic in
-    // save_clip would skip Phase 3 and leave is_clipping stuck true forever,
-    // blocking all future clips until the app is restarted.
-    let clip_task = tokio::task::spawn({
+    // Phase 2: FFmpeg execution (no lock held — other commands can proceed)
+    let mut clip_task = AbortOnDrop::new(tokio::task::spawn({
         let clipper = clipper.clone();
         let video_path = video_path.clone();
         let output_path = output_path.clone();
@@ -289,10 +357,11 @@ pub async fn save_clip_logic(
                 .await
                 .map_err(|e| e.to_string())
         }
-    });
-    let result = match clip_task.await {
-        Ok(r) => r,
-        Err(join_err) => {
+    }));
+
+    let result = match tokio::time::timeout(CLIP_TIMEOUT, &mut clip_task.handle).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(join_err)) => {
             if join_err.is_panic() {
                 Err(format!(
                     "Clip generation panicked: {:?}",
@@ -302,24 +371,34 @@ pub async fn save_clip_logic(
                 Err(format!("Clip task cancelled: {}", join_err))
             }
         }
+        Err(_) => {
+            drop(clip_task);
+            Err("Clip generation timed out after 10 minutes".to_string())
+        }
     };
 
     // Phase 3: Update state (re-acquire lock)
-    {
-        let mut ctrl = controller.lock().await;
-        ctrl.is_clipping = false;
+    if let Ok(ref clip_result) = result {
+        if clip_result.success {
+            let video_path_str = video_path.to_str().ok_or_else(|| {
+                let msg = "Video path contains non-UTF8 characters".to_string();
+                eprintln!("[commands] Failed to record clip in SQLite: {}", msg);
+                msg
+            })?;
 
-        if let Ok(ref clip_result) = result {
-            if clip_result.success {
-                if let Some(video_path_str) = video_path.to_str() {
-                    let _ = ctrl.store.add_clip(
-                        video_path_str,
-                        &clip_result.path,
-                        start_time,
-                        end_time,
-                    );
-                    ctrl.clip_count += 1;
-                }
+            let mut ctrl = controller.lock().await;
+            if let Err(e) =
+                ctrl.store
+                    .add_clip(video_path_str, &clip_result.path, start_time, end_time)
+            {
+                eprintln!("[commands] Failed to save clip metadata to SQLite: {}", e);
+                return Err(format!(
+                    "Clip saved to disk, but failed to record in database: {}",
+                    e
+                ));
+            }
+            if ctrl.current_video.as_deref() == Some(video_path.as_path()) {
+                ctrl.clip_count += 1;
             }
         }
     }
@@ -349,44 +428,41 @@ pub async fn get_clips(state: State<'_, Arc<Mutex<Controller>>>) -> Result<Vec<C
 }
 
 /// Core logic for deleting a clip, separated from Tauri wrapper for testability
-pub async fn delete_clip_logic(
-    controller: Arc<Mutex<Controller>>,
-    id: i64,
-    clip_path: String,
-) -> Result<(), String> {
+pub async fn delete_clip_logic(controller: Arc<Mutex<Controller>>, id: i64) -> Result<(), String> {
     let ctrl = controller.lock().await;
-    ctrl.delete_clip(id, &clip_path).map_err(|e| e.to_string())
+    ctrl.delete_clip(id).map_err(|e| e.to_string())
 }
 
-/// Delete a clip by ID — removes the file from disk and the DB entry.
+/// Delete a clip by ID — looks up the authoritative clip path in SQLite,
+/// removes the file from disk, and deletes the DB entry.
 #[tauri::command]
-pub async fn delete_clip(
-    state: State<'_, Arc<Mutex<Controller>>>,
-    id: i64,
-    clip_path: String,
-) -> Result<(), String> {
-    delete_clip_logic(state.inner().clone(), id, clip_path).await
+pub async fn delete_clip(state: State<'_, Arc<Mutex<Controller>>>, id: i64) -> Result<(), String> {
+    delete_clip_logic(state.inner().clone(), id).await
 }
 
-/// Core logic for starting video server, separated from Tauri wrapper for testability
+/// Core logic for starting/refreshing the video server for the currently loaded video.
 pub async fn start_video_server_logic(
-    video_server: Arc<Mutex<crate::video_server::VideoServer>>,
-    path: String,
+    controller: Arc<Mutex<Controller>>,
+    video_server: Arc<Mutex<VideoServer>>,
 ) -> Result<String, String> {
+    let play_path = {
+        let ctrl = controller.lock().await;
+        ctrl.last_play_path
+            .clone()
+            .ok_or_else(|| "No video loaded".to_string())?
+    };
     let mut server = video_server.lock().await;
-    let port = server.start(PathBuf::from(&path))?;
-    Ok(format!("http://127.0.0.1:{}/video.mp4", port))
+    server.start_with_url(play_path)
 }
 
-/// Start a local HTTP server to stream video files with range request support.
-/// This is needed for WebKitGTK on Linux which doesn't support range requests
-/// on the asset:// protocol.
+/// Start (or refresh) the local HTTP server to stream the currently loaded video
+/// with range request support and per-session token authentication.
 #[tauri::command]
 pub async fn start_video_server(
-    video_server: State<'_, Arc<Mutex<crate::video_server::VideoServer>>>,
-    path: String,
+    state: State<'_, Arc<Mutex<Controller>>>,
+    video_server: State<'_, Arc<Mutex<VideoServer>>>,
 ) -> Result<String, String> {
-    start_video_server_logic(video_server.inner().clone(), path).await
+    start_video_server_logic(state.inner().clone(), video_server.inner().clone()).await
 }
 
 /// Core logic for getting settings, separated from Tauri wrapper for testability
@@ -406,15 +482,8 @@ pub async fn get_settings(state: State<'_, Arc<Mutex<Controller>>>) -> Result<Se
 /// Core logic for saving settings, separated from Tauri wrapper for testability
 pub async fn save_settings_logic(
     controller: Arc<Mutex<Controller>>,
-    mut settings: Settings,
+    settings: Settings,
 ) -> Result<(), String> {
-    // Normalize empty output_dir string to None
-    if let Some(ref dir) = settings.output_dir {
-        if dir.as_os_str().is_empty() {
-            settings.output_dir = None;
-        }
-    }
-
     let mut ctrl = controller.lock().await;
     ctrl.update_settings(settings).map_err(|e| e.to_string())
 }
@@ -434,36 +503,58 @@ pub async fn save_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::ClipStore;
     use std::path::PathBuf;
     use tempfile::TempDir;
+    use tokio::process::Command;
 
     fn create_test_controller() -> (Arc<Mutex<Controller>>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.json");
         let db_path = temp_dir.path().join("test.db");
-
-        let store = ClipStore::with_path(&db_path).unwrap();
         let clips_dir = temp_dir.path().join("clips");
-        std::fs::create_dir_all(&clips_dir).unwrap();
 
-        (
-            Arc::new(Mutex::new(Controller {
-                clipper: Clipper::new(5.0, 5.0),
-                settings: Settings::default(),
-                store,
-                current_video: None,
-                clip_count: 0,
-                is_clipping: false,
-                clips_dir,
-                last_play_path: None,
-            })),
-            temp_dir,
-        )
+        let controller = Controller::with_paths(config_path, db_path, clips_dir).unwrap();
+        (Arc::new(Mutex::new(controller)), temp_dir)
     }
 
-    fn dummy_progress_tx() -> mpsc::Sender<ConversionStatus> {
-        let (tx, _rx) = mpsc::channel(100);
-        tx
+    fn create_test_video_server() -> Arc<Mutex<VideoServer>> {
+        Arc::new(Mutex::new(VideoServer::new()))
+    }
+
+    fn progress_channel() -> (
+        mpsc::Sender<ConversionStatus>,
+        mpsc::Receiver<ConversionStatus>,
+    ) {
+        mpsc::channel(100)
+    }
+
+    async fn create_test_video(path: &std::path::Path, duration_secs: u32, color: &str) {
+        let d_str = duration_secs.to_string();
+        let lavfi = format!("color=c={}:s=320x240:d={}", color, duration_secs);
+        let output = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &lavfi,
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-t",
+                &d_str,
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Failed to create test video {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]
@@ -506,7 +597,7 @@ mod tests {
             buffer_before: 5.0,
             buffer_after: 5.0,
             clip_key: "c".to_string(),
-            output_dir: Some(PathBuf::from("")),
+            output_dir: Some(PathBuf::from("   ")),
             theme: crate::settings::Theme::Dark,
         };
 
@@ -527,7 +618,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_clips_logic_with_clips() {
-        let (controller, controller_temp_dir) = create_test_controller();
+        let (controller, _controller_temp_dir) = create_test_controller();
         let temp_dir = TempDir::new().unwrap();
 
         let video_path = temp_dir.path().join("test_video.mp4");
@@ -561,13 +652,11 @@ mod tests {
 
         let clips = get_clips_logic(controller).await.unwrap();
         assert_eq!(clips.len(), 2);
-
-        drop(controller_temp_dir);
     }
 
     #[tokio::test]
-    async fn test_delete_clip_logic() {
-        let (controller, controller_temp_dir) = create_test_controller();
+    async fn test_delete_clip_logic_uses_authoritative_db_path() {
+        let (controller, _controller_temp_dir) = create_test_controller();
         let temp_dir = TempDir::new().unwrap();
 
         let video_path = temp_dir.path().join("test_video.mp4");
@@ -575,6 +664,9 @@ mod tests {
 
         let clip_path = temp_dir.path().join("clip1.mp4");
         std::fs::write(&clip_path, "fake clip content").unwrap();
+
+        let unrelated_file = temp_dir.path().join("do_not_delete.txt");
+        std::fs::write(&unrelated_file, "important").unwrap();
 
         let clip_id = {
             let mut ctrl = controller.lock().await;
@@ -591,29 +683,77 @@ mod tests {
             clip.id
         };
 
-        let result = delete_clip_logic(
-            controller.clone(),
-            clip_id,
-            clip_path.to_str().unwrap().to_string(),
-        )
-        .await;
-
+        let result = delete_clip_logic(controller.clone(), clip_id).await;
         assert!(result.is_ok());
         assert!(!clip_path.exists());
+        assert!(unrelated_file.exists());
 
         let clips = get_clips_logic(controller).await.unwrap();
         assert_eq!(clips.len(), 0);
-
-        drop(controller_temp_dir);
     }
 
     #[tokio::test]
-    async fn test_save_clip_logic_no_video() {
+    async fn test_delete_clip_logic_propagates_fs_error_and_keeps_db_row() {
+        let (controller, temp_dir) = create_test_controller();
+
+        let dir_as_clip = temp_dir.path().join("not_a_file_dir");
+        std::fs::create_dir(&dir_as_clip).unwrap();
+
+        let clip_id = {
+            let ctrl = controller.lock().await;
+            ctrl.store
+                .add_clip("/test/video.mp4", dir_as_clip.to_str().unwrap(), 0.0, 5.0)
+                .unwrap()
+                .id
+        };
+
+        let result = delete_clip_logic(controller.clone(), clip_id).await;
+        assert!(result.is_err());
+
+        // DB row must remain preserved
+        let ctrl = controller.lock().await;
+        assert!(ctrl.store.get_clip_by_id(clip_id).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_save_clip_logic_no_video_releases_permit() {
         let (controller, _temp_dir) = create_test_controller();
 
-        let result = save_clip_logic(controller, 10.0, 100.0).await;
+        let result = save_clip_logic(controller.clone(), 10.0, 100.0).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "No video loaded");
+
+        let ctrl = controller.lock().await;
+        assert!(!ctrl.is_clipping());
+        assert_eq!(ctrl.clip_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_save_clip_logic_rejects_non_finite_and_invalid_bounds() {
+        let (controller, _temp_dir) = create_test_controller();
+
+        let bad_cases = [
+            (f64::NAN, 10.0),
+            (5.0, f64::NAN),
+            (f64::INFINITY, 10.0),
+            (5.0, f64::INFINITY),
+            (-1.0, 10.0),
+            (5.0, 0.0),
+            (5.0, -5.0),
+        ];
+
+        for (pos, dur) in bad_cases {
+            let result = save_clip_logic(controller.clone(), pos, dur).await;
+            assert!(
+                result.is_err(),
+                "Expected error for pos={:?}, dur={:?}",
+                pos,
+                dur
+            );
+        }
+
+        let ctrl = controller.lock().await;
+        assert_eq!(ctrl.clip_semaphore.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -624,25 +764,59 @@ mod tests {
         let video_path = temp_dir.path().join("test_video.mp4");
         std::fs::write(&video_path, "fake video content").unwrap();
 
+        let held_permit = {
+            let mut ctrl = controller.lock().await;
+            ctrl.current_video = Some(video_path);
+            Arc::clone(&ctrl.clip_semaphore)
+                .try_acquire_owned()
+                .unwrap()
+        };
+
+        let result = save_clip_logic(controller.clone(), 10.0, 100.0).await;
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), "Clip already in progress");
+
+        drop(held_permit);
+        let ctrl = controller.lock().await;
+        assert!(!ctrl.is_clipping());
+    }
+
+    #[tokio::test]
+    async fn test_save_clip_logic_cancellation_releases_permit() {
+        let (controller, temp_dir) = create_test_controller();
+
+        let video_path = temp_dir.path().join("test_video.mp4");
+        create_test_video(&video_path, 6, "blue").await;
+
         {
             let mut ctrl = controller.lock().await;
             ctrl.current_video = Some(video_path);
-            ctrl.is_clipping = true;
         }
 
-        let result = save_clip_logic(controller, 10.0, 100.0).await;
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "Clip already in progress");
+        // Start save_clip_logic in a spawned task and abort it quickly to
+        // simulate future cancellation mid-Phase 2.
+        let handle = tokio::spawn(save_clip_logic(controller.clone(), 3.0, 6.0));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        // Permit MUST be released even after task cancellation!
+        let ctrl = controller.lock().await;
+        assert!(!ctrl.is_clipping());
+        assert_eq!(ctrl.clip_semaphore.available_permits(), 1);
     }
 
     #[tokio::test]
     async fn test_open_video_logic_file_not_found() {
         let (controller, _temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+        let (tx, _rx) = progress_channel();
 
         let result = open_video_logic(
             controller,
+            video_server,
             PathBuf::from("/nonexistent/video.mp4"),
-            dummy_progress_tx(),
+            tx,
         )
         .await;
 
@@ -651,152 +825,245 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_open_video_logic_web_format() {
-        use tempfile::TempDir;
-        use tokio::process::Command;
+    async fn test_open_video_logic_rejects_directory() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+        let (tx, _rx) = progress_channel();
 
+        let result = open_video_logic(
+            controller.clone(),
+            video_server,
+            temp_dir.path().to_path_buf(),
+            tx,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not a file"));
+
+        let ctrl = controller.lock().await;
+        assert!(ctrl.current_video.is_none());
+        assert!(ctrl.last_play_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_open_video_logic_failure_preserves_previous_state() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        // First open a valid video
+        let good_video = temp_dir.path().join("good.mp4");
+        create_test_video(&good_video, 2, "green").await;
+        let canonical_good = std::fs::canonicalize(&good_video).unwrap();
+
+        let (tx1, _rx1) = progress_channel();
+        let ok_res = open_video_logic(
+            controller.clone(),
+            video_server.clone(),
+            good_video.clone(),
+            tx1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_res.source_path, canonical_good.to_string_lossy());
+
+        // Now try to open a corrupt MP4 that fails ffprobe duration check
+        let corrupt_video = temp_dir.path().join("corrupt.mp4");
+        std::fs::write(&corrupt_video, b"this is definitely not a valid mp4").unwrap();
+
+        let (tx2, _rx2) = progress_channel();
+        let err_res =
+            open_video_logic(controller.clone(), video_server.clone(), corrupt_video, tx2).await;
+        assert!(err_res.is_err());
+
+        // Controller must STILL point to the previously loaded good video
+        let ctrl = controller.lock().await;
+        assert_eq!(ctrl.current_video, Some(canonical_good.clone()));
+        assert_eq!(ctrl.last_play_path, Some(canonical_good));
+    }
+
+    #[tokio::test]
+    async fn test_open_video_logic_concurrent_generation_guard() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        // Slow-to-convert non-web MKV (needs conversion) vs fast web-compatible MP4
+        let slow_mkv = temp_dir.path().join("slow.mkv");
+        let fast_mp4 = temp_dir.path().join("fast.mp4");
+        create_test_video(&slow_mkv, 2, "red").await;
+        create_test_video(&fast_mp4, 2, "blue").await;
+        let canonical_fast = std::fs::canonicalize(&fast_mp4).unwrap();
+
+        let (tx_slow, _rx_slow) = progress_channel();
+        let slow_handle = tokio::spawn(open_video_logic(
+            controller.clone(),
+            video_server.clone(),
+            slow_mkv,
+            tx_slow,
+        ));
+
+        // Wait briefly so slow_handle registers generation 1 and enters conversion
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let (tx_fast, _rx_fast) = progress_channel();
+        let fast_res =
+            open_video_logic(controller.clone(), video_server.clone(), fast_mp4, tx_fast).await;
+        assert!(
+            fast_res.is_ok(),
+            "Newer open_video should succeed: {:?}",
+            fast_res.err()
+        );
+
+        let slow_res = slow_handle.await.unwrap();
+        // Either slow finished before fast started (then fast won after), or slow was superseded.
+        // In BOTH cases, the final Controller state MUST be fast_mp4!
+        let _ = slow_res;
+        let ctrl = controller.lock().await;
+        assert_eq!(ctrl.current_video, Some(canonical_fast.clone()));
+        assert_eq!(ctrl.last_play_path, Some(canonical_fast));
+    }
+
+    #[tokio::test]
+    async fn test_open_video_logic_conversion_timeout_emits_failed_status() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+
+        let video_mkv = temp_dir.path().join("timeout_test.mkv");
+        create_test_video(&video_mkv, 2, "yellow").await;
+
+        let (tx, mut rx) = progress_channel();
+        // Zero-duration timeout guarantees immediate timeout in Phase 2
+        let res = open_video_logic_with_timeout(
+            controller.clone(),
+            video_server,
+            video_mkv,
+            tx,
+            Duration::from_nanos(1),
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("timed out"));
+
+        let mut saw_failed = false;
+        while let Some(status) = rx.recv().await {
+            if matches!(status, ConversionStatus::Failed(msg) if msg.contains("timed out")) {
+                saw_failed = true;
+            }
+        }
+        assert!(
+            saw_failed,
+            "Conversion timeout must emit ConversionStatus::Failed so UI overlay clears"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_video_logic_web_format() {
         let (controller, _temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
         let test_dir = TempDir::new().unwrap();
         let video_path = test_dir.path().join("test_video.mp4");
+        create_test_video(&video_path, 2, "black").await;
+        let canonical = std::fs::canonicalize(&video_path).unwrap();
 
-        // Create a small test video using FFmpeg
-        let output = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=320x240:d=2",
-                "-c:v",
-                "libx264",
-                "-t",
-                "2",
-                video_path.to_str().unwrap(),
-            ])
-            .output()
-            .await
-            .unwrap();
-
-        if !output.status.success() {
-            panic!("Failed to create test video");
-        }
-
+        let (tx, _rx) = progress_channel();
         let result =
-            open_video_logic(controller.clone(), video_path.clone(), dummy_progress_tx()).await;
+            open_video_logic(controller.clone(), video_server.clone(), video_path, tx).await;
 
         assert!(result.is_ok(), "Should succeed: {:?}", result.err());
         let response = result.unwrap();
 
-        assert_eq!(response.source_path, video_path.to_str().unwrap());
+        assert_eq!(response.source_path, canonical.to_string_lossy());
         assert!(!response.converted, "MP4 should not need conversion");
+        assert!(response.stream_url.starts_with("http://127.0.0.1:"));
+        assert!(response.stream_url.contains("/video?v="));
         assert!(
             response.duration >= 1.5 && response.duration <= 2.5,
             "Duration should be ~2 seconds"
         );
 
-        // Verify controller state was updated
         let ctrl = controller.lock().await;
-        assert_eq!(ctrl.current_video, Some(video_path));
+        assert_eq!(ctrl.current_video, Some(canonical.clone()));
+        assert_eq!(ctrl.last_play_path, Some(canonical));
     }
 
     #[tokio::test]
     async fn test_open_video_logic_non_web_format() {
-        use tempfile::TempDir;
-        use tokio::process::Command;
-
         let (controller, _temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
         let test_dir = TempDir::new().unwrap();
         let video_path = test_dir.path().join("test_video.mkv");
+        create_test_video(&video_path, 2, "red").await;
+        let canonical = std::fs::canonicalize(&video_path).unwrap();
 
-        // Create a small test video in MKV format
-        let output = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=red:s=320x240:d=2",
-                "-c:v",
-                "libx264",
-                "-t",
-                "2",
-                video_path.to_str().unwrap(),
-            ])
-            .output()
-            .await
-            .unwrap();
-
-        if !output.status.success() {
-            panic!("Failed to create test video");
-        }
-
+        let (tx, mut rx) = progress_channel();
         let result =
-            open_video_logic(controller.clone(), video_path.clone(), dummy_progress_tx()).await;
+            open_video_logic(controller.clone(), video_server.clone(), video_path, tx).await;
 
         assert!(result.is_ok(), "Should succeed: {:?}", result.err());
         let response = result.unwrap();
 
-        assert_eq!(response.source_path, video_path.to_str().unwrap());
+        assert_eq!(response.source_path, canonical.to_string_lossy());
         assert!(response.converted, "MKV should need conversion");
         assert!(response.play_path.ends_with(".converted.mp4"));
+        assert!(response.stream_url.starts_with("http://127.0.0.1:"));
+        assert!(response.stream_url.contains("/video?v="));
         assert!(
             response.duration >= 1.5 && response.duration <= 2.5,
             "Duration should be ~2 seconds"
         );
 
-        // Verify controller state was updated
+        let mut saw_completed = false;
+        while let Some(status) = rx.recv().await {
+            if matches!(status, ConversionStatus::Completed { .. }) {
+                saw_completed = true;
+            }
+        }
+        assert!(saw_completed, "Expected ConversionStatus::Completed event");
+
         let ctrl = controller.lock().await;
-        assert_eq!(ctrl.current_video, Some(video_path));
+        assert_eq!(ctrl.current_video, Some(canonical));
     }
 
     #[tokio::test]
-    async fn test_start_video_server_logic() {
-        use crate::video_server::VideoServer;
-        use tempfile::TempDir;
+    async fn test_start_video_server_logic_no_video_loaded() {
+        let (controller, _temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
 
-        let temp_dir = TempDir::new().unwrap();
+        let result = start_video_server_logic(controller, video_server).await;
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), "No video loaded");
+    }
+
+    #[tokio::test]
+    async fn test_start_video_server_logic_uses_controller_play_path() {
+        let (controller, temp_dir) = create_test_controller();
         let video_path = temp_dir.path().join("test_video.mp4");
         std::fs::write(&video_path, "fake video content").unwrap();
 
-        let video_server = Arc::new(Mutex::new(VideoServer::new()));
+        {
+            let mut ctrl = controller.lock().await;
+            ctrl.last_play_path = Some(video_path);
+        }
 
-        let result = start_video_server_logic(
-            video_server.clone(),
-            video_path.to_str().unwrap().to_string(),
-        )
-        .await;
+        let video_server = create_test_video_server();
+        let result = start_video_server_logic(controller, video_server.clone()).await;
 
         assert!(result.is_ok(), "Should succeed: {:?}", result.err());
         let url = result.unwrap();
 
+        let token = video_server.lock().await.token().to_string();
         assert!(url.starts_with("http://127.0.0.1:"));
-        assert!(url.ends_with("/video.mp4"));
-    }
-
-    #[tokio::test]
-    async fn test_start_video_server_logic_file_not_found() {
-        use crate::video_server::VideoServer;
-
-        let video_server = Arc::new(Mutex::new(VideoServer::new()));
-
-        let result =
-            start_video_server_logic(video_server, "/nonexistent/video.mp4".to_string()).await;
-
-        // The server should still start even if file doesn't exist
-        // (file existence is checked when serving, not when starting)
-        assert!(result.is_ok());
+        assert!(url.contains(&format!("/{}/video?v=", token)));
     }
 
     #[tokio::test]
     async fn test_get_clips_logic_no_video_loaded() {
         let (controller, _temp_dir) = create_test_controller();
 
-        // Don't set current_video, so it should return empty list
         let result = get_clips_logic(controller).await;
-
         assert!(result.is_ok());
-        let clips = result.unwrap();
-        assert_eq!(clips.len(), 0);
+        assert_eq!(result.unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -817,7 +1084,6 @@ mod tests {
         let result = save_settings_logic(controller.clone(), settings).await;
         assert!(result.is_ok());
 
-        // Verify settings were saved
         let loaded = get_settings_logic(controller).await.unwrap();
         assert_eq!(loaded.buffer_before, 3.0);
         assert_eq!(loaded.buffer_after, 8.0);
@@ -831,7 +1097,7 @@ mod tests {
         let (controller, _temp_dir) = create_test_controller();
 
         let settings = Settings {
-            buffer_before: -1.0, // Invalid: negative
+            buffer_before: -1.0,
             buffer_after: 5.0,
             clip_key: "c".to_string(),
             output_dir: None,
@@ -849,7 +1115,7 @@ mod tests {
 
         let settings = Settings {
             buffer_before: 5.0,
-            buffer_after: -1.0, // Invalid: negative
+            buffer_after: -1.0,
             clip_key: "c".to_string(),
             output_dir: None,
             theme: crate::settings::Theme::Dark,
@@ -867,7 +1133,7 @@ mod tests {
         let settings = Settings {
             buffer_before: 5.0,
             buffer_after: 5.0,
-            clip_key: "ab".to_string(), // Invalid: more than one character
+            clip_key: "ab".to_string(),
             output_dir: None,
             theme: crate::settings::Theme::Dark,
         };
@@ -882,7 +1148,7 @@ mod tests {
         let (controller, _temp_dir) = create_test_controller();
 
         let settings = Settings {
-            buffer_before: 120.0, // Invalid: > 60 seconds
+            buffer_before: 120.0,
             buffer_after: 5.0,
             clip_key: "c".to_string(),
             output_dir: None,
@@ -901,7 +1167,7 @@ mod tests {
         let settings = Settings {
             buffer_before: 5.0,
             buffer_after: 5.0,
-            clip_key: "".to_string(), // Invalid: empty
+            clip_key: "".to_string(),
             output_dir: None,
             theme: crate::settings::Theme::Dark,
         };
@@ -919,9 +1185,7 @@ mod tests {
             buffer_before: 5.0,
             buffer_after: 5.0,
             clip_key: "c".to_string(),
-            output_dir: Some(std::path::PathBuf::from(
-                "/nonexistent/path/that/does/not/exist",
-            )),
+            output_dir: Some(PathBuf::from("/nonexistent/path/that/does/not/exist")),
             theme: crate::settings::Theme::Dark,
         };
 
@@ -932,52 +1196,25 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_clips_logic_with_current_video() {
-        use tempfile::TempDir;
-        use tokio::process::Command;
-
         let (controller, temp_dir) = create_test_controller();
 
-        // Create a test video
         let video_path = temp_dir.path().join("test_video.mp4");
-        let output = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=blue:s=320x240:d=5",
-                "-c:v",
-                "libx264",
-                "-t",
-                "5",
-                video_path.to_str().unwrap(),
-            ])
-            .output()
-            .await
-            .unwrap();
+        create_test_video(&video_path, 2, "blue").await;
 
-        if !output.status.success() {
-            panic!("Failed to create test video");
-        }
-
-        // Set current video
         {
             let mut ctrl = controller.lock().await;
             ctrl.current_video = Some(video_path);
         }
 
-        // Get clips should return empty list (no clips yet)
         let result = get_clips_logic(controller).await;
         assert!(result.is_ok());
-        let clips = result.unwrap();
-        assert_eq!(clips.len(), 0);
+        assert_eq!(result.unwrap().len(), 0);
     }
 
     #[tokio::test]
     async fn test_save_settings_logic_max_valid_buffers() {
         let (controller, _temp_dir) = create_test_controller();
 
-        // Test with maximum valid buffer values (60 seconds)
         let settings = Settings {
             buffer_before: 60.0,
             buffer_after: 60.0,
@@ -989,7 +1226,6 @@ mod tests {
         let result = save_settings_logic(controller.clone(), settings).await;
         assert!(result.is_ok());
 
-        // Verify settings were saved
         let loaded = get_settings_logic(controller).await.unwrap();
         assert_eq!(loaded.buffer_before, 60.0);
         assert_eq!(loaded.buffer_after, 60.0);
@@ -999,7 +1235,6 @@ mod tests {
     async fn test_save_settings_logic_zero_buffers() {
         let (controller, _temp_dir) = create_test_controller();
 
-        // Test with zero buffer values (minimum valid)
         let settings = Settings {
             buffer_before: 0.0,
             buffer_after: 0.0,
@@ -1011,7 +1246,6 @@ mod tests {
         let result = save_settings_logic(controller.clone(), settings).await;
         assert!(result.is_ok());
 
-        // Verify settings were saved
         let loaded = get_settings_logic(controller).await.unwrap();
         assert_eq!(loaded.buffer_before, 0.0);
         assert_eq!(loaded.buffer_after, 0.0);
@@ -1021,21 +1255,15 @@ mod tests {
     async fn test_delete_clip_logic_nonexistent_clip() {
         let (controller, _temp_dir) = create_test_controller();
 
-        // Try to delete a clip that doesn't exist
-        let result = delete_clip_logic(controller, 999, "/nonexistent/clip.mp4".to_string()).await;
-
-        // Should succeed (no error if clip doesn't exist)
+        let result = delete_clip_logic(controller, 999).await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn test_open_video_logic_with_webm_format() {
-        use tempfile::TempDir;
-        use tokio::process::Command;
-
         let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
 
-        // Create a WebM video
         let video_path = temp_dir.path().join("test_video.webm");
         let output = Command::new("ffmpeg")
             .args([
@@ -1053,67 +1281,50 @@ mod tests {
             .output()
             .await
             .unwrap();
+        assert!(output.status.success(), "Failed to create WebM test video");
+        let canonical = std::fs::canonicalize(&video_path).unwrap();
 
-        if !output.status.success() {
-            panic!("Failed to create WebM test video");
-        }
+        let (tx, _rx) = progress_channel();
+        let result = open_video_logic(controller.clone(), video_server, video_path, tx).await;
 
-        let result =
-            open_video_logic(controller.clone(), video_path.clone(), dummy_progress_tx()).await;
-
-        // Should succeed (WebM is web-compatible)
         assert!(result.is_ok(), "Should succeed: {:?}", result.err());
         let response = result.unwrap();
 
-        // Verify the response
-        assert_eq!(response.source_path, video_path.to_str().unwrap());
+        assert_eq!(response.source_path, canonical.to_string_lossy());
+        assert!(!response.converted);
+        assert!(response.stream_url.starts_with("http://127.0.0.1:"));
         assert!(response.duration >= 1.5 && response.duration <= 2.5);
     }
 
     #[tokio::test]
     async fn test_save_clip_logic_with_valid_video() {
-        use tempfile::TempDir;
-        use tokio::process::Command;
-
         let (controller, temp_dir) = create_test_controller();
 
-        // Create a test video
         let video_path = temp_dir.path().join("test_video.mp4");
-        let output = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=red:s=320x240:d=10",
-                "-c:v",
-                "libx264",
-                "-t",
-                "10",
-                video_path.to_str().unwrap(),
-            ])
-            .output()
-            .await
-            .unwrap();
+        create_test_video(&video_path, 10, "red").await;
+        let canonical = std::fs::canonicalize(&video_path).unwrap();
 
-        if !output.status.success() {
-            panic!("Failed to create test video");
-        }
-
-        // Set current video
         {
             let mut ctrl = controller.lock().await;
-            ctrl.current_video = Some(video_path);
+            ctrl.current_video = Some(canonical.clone());
         }
 
-        // Try to save a clip (this will actually call FFmpeg)
         let result = save_clip_logic(controller.clone(), 5.0, 10.0).await;
+        assert!(result.is_ok(), "save_clip_logic failed: {:?}", result.err());
 
-        // Should succeed (or fail gracefully if FFmpeg is not available)
-        if result.is_ok() {
-            let clip = result.unwrap();
-            assert!(clip.success);
-            assert!(clip.path.len() > 0);
-        }
+        let clip = result.unwrap();
+        assert!(clip.success);
+        assert!(!clip.path.is_empty());
+        assert!(std::path::Path::new(&clip.path).is_file());
+
+        // Verify permit was released and clip was persisted in SQLite
+        let mut ctrl = controller.lock().await;
+        assert!(!ctrl.is_clipping());
+        assert_eq!(ctrl.clip_semaphore.available_permits(), 1);
+        assert_eq!(ctrl.clip_count, 1);
+
+        let stored = ctrl.get_clips().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].clip_path, clip.path);
     }
 }

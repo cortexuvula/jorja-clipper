@@ -1,15 +1,16 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
 
 /// Parse a datetime string that may be RFC 3339 (with timezone) or naive (without timezone).
 /// Naive datetimes are treated as UTC.
 fn parse_datetime(s: &str) -> Result<DateTime<Utc>, String> {
-    // Try RFC 3339 first (e.g. "2026-05-24T07:46:33.067665Z" or "+00:00")
+    // Try RFC 3339 first (e.g. "2026-05-24T07:46:33.067665000Z" or "+00:00")
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&Utc));
     }
@@ -40,12 +41,17 @@ impl ClipStore {
     }
 
     /// Create a ClipStore with a custom database path (useful for testing)
-    pub fn with_path(db_path: &std::path::Path) -> AppResult<Self> {
+    pub fn with_path(db_path: &Path) -> AppResult<Self> {
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
 
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -76,6 +82,16 @@ impl ClipStore {
             [],
         )?;
 
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if user_version < 1 {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_clips_video_path_created
+                 ON clips(video_path, created_at DESC, id DESC)",
+                [],
+            )?;
+            conn.pragma_update(None, "user_version", 1i64)?;
+        }
+
         Ok(())
     }
 
@@ -87,6 +103,7 @@ impl ClipStore {
         end_time: f64,
     ) -> AppResult<Clip> {
         let created_at = Utc::now();
+        let created_str = created_at.to_rfc3339_opts(SecondsFormat::Nanos, true);
         let conn = self
             .conn
             .lock()
@@ -95,13 +112,7 @@ impl ClipStore {
         conn.execute(
             "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                video_path,
-                clip_path,
-                start_time,
-                end_time,
-                created_at.to_rfc3339()
-            ],
+            params![video_path, clip_path, start_time, end_time, created_str],
         )?;
 
         let id = conn.last_insert_rowid();
@@ -116,6 +127,40 @@ impl ClipStore {
         })
     }
 
+    pub fn get_clip_by_id(&self, id: i64) -> AppResult<Option<Clip>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, video_path, clip_path, start_time, end_time, created_at
+             FROM clips
+             WHERE id = ?1",
+        )?;
+
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            let created_str: String = row.get(5)?;
+            let created_at = parse_datetime(&created_str).unwrap_or_else(|e| {
+                eprintln!(
+                    "[storage] Clip id={} has unparseable created_at ({}); using UNIX_EPOCH fallback",
+                    id, e
+                );
+                DateTime::<Utc>::UNIX_EPOCH
+            });
+            Ok(Some(Clip {
+                id: row.get(0)?,
+                video_path: row.get(1)?,
+                clip_path: row.get(2)?,
+                start_time: row.get(3)?,
+                end_time: row.get(4)?,
+                created_at,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn get_clips_for_video(&self, video_path: &str) -> AppResult<Vec<Clip>> {
         let conn = self
             .conn
@@ -125,31 +170,47 @@ impl ClipStore {
             "SELECT id, video_path, clip_path, start_time, end_time, created_at
              FROM clips
              WHERE video_path = ?1
-             ORDER BY created_at DESC",
+             ORDER BY created_at DESC, id DESC",
         )?;
 
-        let clips = stmt.query_map(params![video_path], |row| {
-            let created_str: String = row.get(5)?;
-            let created_at = parse_datetime(&created_str).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    5,
-                    rusqlite::types::Type::Text,
-                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                )
-            })?;
-            Ok(Clip {
-                id: row.get(0)?,
-                video_path: row.get(1)?,
-                clip_path: row.get(2)?,
-                start_time: row.get(3)?,
-                end_time: row.get(4)?,
-                created_at,
-            })
+        let rows = stmt.query_map(params![video_path], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
         })?;
 
         let mut result = Vec::new();
-        for clip in clips {
-            result.push(clip?);
+        for row_res in rows {
+            match row_res {
+                Ok((id, vp, clip_path, start_time, end_time, created_str)) => {
+                    match parse_datetime(&created_str) {
+                        Ok(created_at) => {
+                            result.push(Clip {
+                                id,
+                                video_path: vp,
+                                clip_path,
+                                start_time,
+                                end_time,
+                                created_at,
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[storage] Skipping clip id={} with corrupt created_at: {}",
+                                id, e
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[storage] Skipping corrupt clip row: {}", e);
+                }
+            }
         }
 
         Ok(result)
@@ -164,6 +225,26 @@ impl ClipStore {
         Ok(())
     }
 
+    /// Delete multiple clip rows atomically inside a single SQLite transaction.
+    pub fn delete_clips(&self, ids: &[i64]) -> AppResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM clips WHERE id = ?1")?;
+            for &id in ids {
+                stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn db_path() -> PathBuf {
         crate::util::app_config_dir().join("clips.db")
     }
@@ -173,14 +254,12 @@ impl ClipStore {
 mod tests {
     use super::*;
     use chrono::Datelike;
+    use tempfile::TempDir;
 
     #[test]
     fn test_add_and_retrieve_clip() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
         let clip = store
@@ -193,17 +272,31 @@ mod tests {
         let clips = store.get_clips_for_video("/path/to/video.mp4").unwrap();
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].clip_path, "/path/to/clip.mp4");
+    }
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    #[test]
+    fn test_get_clip_by_id() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let store = ClipStore::with_path(&db_path).unwrap();
+
+        assert!(store.get_clip_by_id(999).unwrap().is_none());
+
+        let clip = store
+            .add_clip("/path/to/video.mp4", "/path/to/clip.mp4", 5.0, 15.0)
+            .unwrap();
+        let fetched = store.get_clip_by_id(clip.id).unwrap().unwrap();
+        assert_eq!(fetched.id, clip.id);
+        assert_eq!(fetched.video_path, "/path/to/video.mp4");
+        assert_eq!(fetched.clip_path, "/path/to/clip.mp4");
+        assert_eq!(fetched.start_time, 5.0);
+        assert_eq!(fetched.end_time, 15.0);
     }
 
     #[test]
     fn test_delete_clip() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db2");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
         let clip = store
@@ -214,8 +307,115 @@ mod tests {
 
         let clips = store.get_clips_for_video("/path/to/video.mp4").unwrap();
         assert_eq!(clips.len(), 0);
+    }
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    #[test]
+    fn test_delete_clips_transactional() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let store = ClipStore::with_path(&db_path).unwrap();
+
+        let c1 = store
+            .add_clip("/test/video.mp4", "/test/clip1.mp4", 0.0, 5.0)
+            .unwrap();
+        let c2 = store
+            .add_clip("/test/video.mp4", "/test/clip2.mp4", 5.0, 10.0)
+            .unwrap();
+        let c3 = store
+            .add_clip("/test/video.mp4", "/test/clip3.mp4", 10.0, 15.0)
+            .unwrap();
+
+        store.delete_clips(&[]).unwrap();
+        assert_eq!(
+            store.get_clips_for_video("/test/video.mp4").unwrap().len(),
+            3
+        );
+
+        store.delete_clips(&[c1.id, c3.id]).unwrap();
+        let remaining = store.get_clips_for_video("/test/video.mp4").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, c2.id);
+    }
+
+    #[test]
+    fn test_wal_mode_index_and_user_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let store = ClipStore::with_path(&db_path).unwrap();
+
+        let conn = store.conn.lock().unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_clips_video_path_created'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1);
+    }
+
+    #[test]
+    fn test_get_clips_ordered_by_created_at_desc_and_id_desc() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let store = ClipStore::with_path(&db_path).unwrap();
+
+        {
+            let conn = store.conn.lock().unwrap();
+            let rows = [
+                (
+                    "/test/video.mp4",
+                    "/test/oldest.mp4",
+                    "2026-05-24T07:00:00.000000000Z",
+                ),
+                (
+                    "/test/video.mp4",
+                    "/test/tie_a.mp4",
+                    "2026-05-24T08:00:00.000000000Z",
+                ),
+                (
+                    "/test/video.mp4",
+                    "/test/tie_b.mp4",
+                    "2026-05-24T08:00:00.000000000Z",
+                ),
+                (
+                    "/test/video.mp4",
+                    "/test/newest.mp4",
+                    "2026-05-24T09:00:00.000000000Z",
+                ),
+            ];
+            for (vp, cp, ts) in rows {
+                conn.execute(
+                    "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                     VALUES (?1, ?2, 0.0, 5.0, ?3)",
+                    params![vp, cp, ts],
+                )
+                .unwrap();
+            }
+        }
+
+        let clips = store.get_clips_for_video("/test/video.mp4").unwrap();
+        let paths: Vec<&str> = clips.iter().map(|c| c.clip_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/test/newest.mp4",
+                "/test/tie_b.mp4",
+                "/test/tie_a.mp4",
+                "/test/oldest.mp4",
+            ]
+        );
     }
 
     #[test]
@@ -254,26 +454,18 @@ mod tests {
 
     #[test]
     fn test_get_clips_for_video_empty() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db3");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
         let clips = store.get_clips_for_video("/nonexistent/video.mp4").unwrap();
         assert_eq!(clips.len(), 0);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_multiple_clips_same_video() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db4");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
         let video_path = "/test/video.mp4";
@@ -291,24 +483,16 @@ mod tests {
 
         let clips = store.get_clips_for_video(video_path).unwrap();
         assert_eq!(clips.len(), 5);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_delete_nonexistent_clip() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db5");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
-        // Delete clip that doesn't exist - should succeed (no rows affected)
         let result = store.delete_clip(999);
         assert!(result.is_ok());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -335,11 +519,8 @@ mod tests {
         use std::sync::Arc;
         use std::thread;
 
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db6");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = Arc::new(ClipStore::with_path(&db_path).unwrap());
 
         let mut handles = vec![];
@@ -360,20 +541,19 @@ mod tests {
 
         let clips = store.get_clips_for_video("/test/video.mp4").unwrap();
         assert_eq!(clips.len(), 5);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
-    fn test_storage_invalid_datetime_handling() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db-invalid-dt");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+    fn test_storage_skips_corrupt_datetime_rows() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
-        // Directly insert a clip with invalid datetime format
+        let valid = store
+            .add_clip("/test/video.mp4", "/test/valid_clip.mp4", 0.0, 5.0)
+            .unwrap();
+
+        // Directly insert a clip with an invalid datetime format
         {
             let conn = store.conn.lock().unwrap();
             conn.execute(
@@ -381,7 +561,7 @@ mod tests {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     "/test/video.mp4",
-                    "/test/clip.mp4",
+                    "/test/corrupt_clip.mp4",
                     0.0,
                     10.0,
                     "invalid-datetime-format",
@@ -390,59 +570,41 @@ mod tests {
             .unwrap();
         }
 
-        // Try to retrieve clips - should handle the invalid datetime gracefully
-        let clips = store.get_clips_for_video("/test/video.mp4");
-        // This should return an error due to the invalid datetime
-        assert!(clips.is_err());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        // Corrupt row should be skipped while valid rows still load cleanly
+        let clips = store.get_clips_for_video("/test/video.mp4").unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, valid.id);
+        assert_eq!(clips[0].clip_path, "/test/valid_clip.mp4");
     }
 
     #[test]
     fn test_init_schema_directly() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db-init-schema");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
-        // Call init_schema directly (it should be idempotent)
-        let result = store.init_schema();
-        assert!(result.is_ok());
-
-        // Call it again to verify idempotency
-        let result = store.init_schema();
-        assert!(result.is_ok());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(store.init_schema().is_ok());
+        assert!(store.init_schema().is_ok());
     }
 
     #[test]
     fn test_with_path_creates_parent_directories() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db-parent-dirs");
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir
+            .path()
+            .join("level1")
+            .join("level2")
+            .join("test.db");
 
-        // Create a nested path that doesn't exist yet
-        let db_path = temp_dir.join("level1").join("level2").join("test.db");
-
-        // with_path should create parent directories automatically
         let result = ClipStore::with_path(&db_path);
         assert!(result.is_ok());
-
-        // Verify the database file was created
         assert!(db_path.exists());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_add_clip_returns_correct_clip() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db-add-clip-return");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
         let video_path = "/test/video.mp4";
@@ -454,31 +616,20 @@ mod tests {
             .add_clip(video_path, clip_path, start_time, end_time)
             .unwrap();
 
-        // Verify the returned clip has the correct values
         assert_eq!(clip.video_path, video_path);
         assert_eq!(clip.clip_path, clip_path);
         assert_eq!(clip.start_time, start_time);
         assert_eq!(clip.end_time, end_time);
-        assert!(clip.id > 0); // Should have a valid ID
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(clip.id > 0);
     }
 
     #[test]
     fn test_delete_clip_returns_ok_even_if_not_found() {
-        let temp_dir = std::env::temp_dir().join("jorja-clipper-test-db-delete-not-found");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let db_path = temp_dir.join("test.db");
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
         let store = ClipStore::with_path(&db_path).unwrap();
 
-        // Try to delete a clip that doesn't exist
         let result = store.delete_clip(999);
-
-        // Should succeed (no error if clip doesn't exist)
         assert!(result.is_ok());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,69 +1,19 @@
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 
 use crate::clipper::Clipper;
 use crate::error::{AppError, AppResult};
 use crate::settings::Settings;
 use crate::storage::{Clip, ClipStore};
 
-impl Controller {
-    /// Update application settings with validation.
-    ///
-    /// Validates buffer values (0-60 seconds), clip_key (single character),
-    /// and output_dir (must exist and be writable if specified).
-    /// Updates the Clipper with new buffer values, saves to disk, and updates
-    /// the Controller's settings.
-    pub fn update_settings(&mut self, new_settings: Settings) -> AppResult<()> {
-        // Validate buffer values
-        if new_settings.buffer_before < 0.0 || new_settings.buffer_before > 60.0 {
-            return Err(AppError::Clip("Buffer before must be 0-60 seconds".into()));
-        }
-        if new_settings.buffer_after < 0.0 || new_settings.buffer_after > 60.0 {
-            return Err(AppError::Clip("Buffer after must be 0-60 seconds".into()));
-        }
-        // Validate clip_key is a single character
-        if new_settings.clip_key.is_empty() || new_settings.clip_key.chars().count() != 1 {
-            return Err(AppError::Clip("Clip key must be a single character".into()));
-        }
-
-        // Validate output_dir if specified
-        if let Some(ref output_dir) = new_settings.output_dir {
-            if !output_dir.exists() {
-                return Err(AppError::Clip(format!(
-                    "Output directory does not exist: {}",
-                    output_dir.display()
-                )));
-            }
-            if !output_dir.is_dir() {
-                return Err(AppError::Clip(format!(
-                    "Output path is not a directory: {}",
-                    output_dir.display()
-                )));
-            }
-            // Check if directory is writable by trying to create a temp file
-            let test_file = output_dir.join(".write_test");
-            match std::fs::File::create(&test_file) {
-                Ok(_) => {
-                    let _ = std::fs::remove_file(&test_file);
-                }
-                Err(e) => {
-                    return Err(AppError::Clip(format!(
-                        "Output directory is not writable: {}",
-                        e
-                    )));
-                }
-            }
-        }
-
-        // Update clipper with new buffer values
-        self.clipper = Clipper::new(new_settings.buffer_before, new_settings.buffer_after);
-
-        // Save to disk
-        new_settings.save()?;
-        self.settings = new_settings;
-
-        Ok(())
-    }
-}
+static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Central orchestrator that owns all backend components.
 ///
@@ -76,26 +26,48 @@ pub struct Controller {
     pub store: ClipStore,
     pub current_video: Option<PathBuf>,
     pub clip_count: i32,
-    pub is_clipping: bool,
     pub clips_dir: PathBuf,
+    pub config_path: PathBuf,
     /// Path of the file currently being played back (the converted MP4 when a
     /// conversion happened, otherwise the source). The background cleanup task
     /// reads this so it never deletes a converted file the user is watching.
     pub last_play_path: Option<PathBuf>,
+    /// Single-permit semaphore serializing clip extraction. Replaces the
+    /// former `is_clipping: bool` flag so permits are released automatically
+    /// via RAII across panics, early returns, and future cancellations.
+    pub clip_semaphore: Arc<Semaphore>,
+    /// Monotonic generation counter incremented on every `open_video` call so
+    /// stale conversions cannot overwrite a newer opened video in Phase 3.
+    pub open_generation: u64,
+    /// Abort handle for any currently running conversion task so a newer
+    /// `open_video` call cancels stale conversion work immediately.
+    pub active_conversion_abort: Option<AbortHandle>,
 }
 
 impl Controller {
-    /// Create a new controller, loading persisted settings and initializing
-    /// the clip database.
-    pub async fn new() -> AppResult<Self> {
-        let settings = Settings::load()?;
-        let store = ClipStore::new()?;
+    /// Create a new controller using the platform application config directory,
+    /// loading persisted settings and initializing the clip database.
+    pub fn new() -> AppResult<Self> {
+        let base_dir = crate::util::app_config_dir();
+        Self::with_paths(
+            base_dir.join("config.json"),
+            base_dir.join("clips.db"),
+            base_dir.join("clips"),
+        )
+    }
+
+    /// Create a controller with explicit paths for config, SQLite DB, and
+    /// converted clips cache. Used by both `Controller::new()` and tests for
+    /// complete isolation from the user's real config directory.
+    pub fn with_paths(
+        config_path: PathBuf,
+        db_path: PathBuf,
+        clips_dir: PathBuf,
+    ) -> AppResult<Self> {
+        let settings = Settings::load_with_path(&config_path)?;
+        let store = ClipStore::with_path(&db_path)?;
         let clipper = Clipper::new(settings.buffer_before, settings.buffer_after);
 
-        // Use clips directory for converted files
-        let clips_dir = crate::util::app_config_dir().join("clips");
-
-        // Create clips directory if it doesn't exist
         if !clips_dir.exists() {
             std::fs::create_dir_all(&clips_dir).map_err(AppError::Io)?;
         }
@@ -106,35 +78,148 @@ impl Controller {
             store,
             current_video: None,
             clip_count: 0,
-            is_clipping: false,
             clips_dir,
+            config_path,
             last_play_path: None,
+            clip_semaphore: Arc::new(Semaphore::new(1)),
+            open_generation: 0,
+            active_conversion_abort: None,
         })
+    }
+
+    /// Returns true if a clip extraction currently holds the clip permit.
+    pub fn is_clipping(&self) -> bool {
+        self.clip_semaphore.available_permits() == 0
+    }
+
+    /// Update application settings with validation.
+    ///
+    /// Normalizes `output_dir`, validates finite buffer values (0-60 seconds),
+    /// `clip_key` (single non-control, non-whitespace Unicode scalar, not `o`/`O`),
+    /// and `output_dir` (must exist and be writable if specified).
+    /// Persists to disk before mutating in-memory `clipper` and `settings`.
+    pub fn update_settings(&mut self, mut new_settings: Settings) -> AppResult<()> {
+        new_settings.normalize_output_dir();
+
+        // Validate finite buffer values in [0.0, 60.0]
+        if !(0.0..=60.0).contains(&new_settings.buffer_before) {
+            return Err(AppError::Validation(
+                "Buffer before must be 0-60 seconds".into(),
+            ));
+        }
+        if !(0.0..=60.0).contains(&new_settings.buffer_after) {
+            return Err(AppError::Validation(
+                "Buffer after must be 0-60 seconds".into(),
+            ));
+        }
+
+        // Validate clip_key: 1 Unicode scalar, not control, not whitespace, not 'o'/'O'
+        let mut chars = new_settings.clip_key.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) => {
+                if ch.is_control() || ch.is_whitespace() {
+                    return Err(AppError::Validation(
+                        "Clip key must be a single non-whitespace printable character".into(),
+                    ));
+                }
+                if ch.eq_ignore_ascii_case(&'o') {
+                    return Err(AppError::Validation(
+                        "Clip key cannot be 'o' (conflicts with Open Video shortcut)".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(AppError::Validation(
+                    "Clip key must be a single character".into(),
+                ));
+            }
+        }
+
+        // Validate output_dir if specified
+        if let Some(ref output_dir) = new_settings.output_dir {
+            if !output_dir.exists() {
+                return Err(AppError::Validation(format!(
+                    "Output directory does not exist: {}",
+                    output_dir.display()
+                )));
+            }
+            if !output_dir.is_dir() {
+                return Err(AppError::Validation(format!(
+                    "Output path is not a directory: {}",
+                    output_dir.display()
+                )));
+            }
+            verify_dir_writable(output_dir)?;
+        }
+
+        // Persist to disk BEFORE mutating in-memory state so a write failure
+        // never leaves `clipper` and `settings` out of sync.
+        new_settings.save_to_path(&self.config_path)?;
+        self.clipper = Clipper::new(new_settings.buffer_before, new_settings.buffer_after);
+        self.settings = new_settings;
+
+        Ok(())
+    }
+
+    /// Fetch clips for a given video path, pruning only entries whose files are
+    /// confirmed missing (`NotFound` while the parent directory still exists) in
+    /// a single SQLite transaction. Does not mutate `Controller` fields.
+    pub(crate) fn fetch_clips_for_video(&self, video_path: &Path) -> AppResult<Vec<Clip>> {
+        let video_path_str = video_path
+            .to_str()
+            .ok_or_else(|| AppError::Clip("Video path contains non-UTF8 characters".to_string()))?;
+        let clips = self.store.get_clips_for_video(video_path_str)?;
+
+        let mut valid_clips = Vec::with_capacity(clips.len());
+        let mut stale_ids = Vec::new();
+
+        for clip in clips {
+            let clip_path = Path::new(&clip.clip_path);
+            match std::fs::metadata(clip_path) {
+                Ok(meta) if meta.is_file() => {
+                    valid_clips.push(clip);
+                }
+                Ok(_) => {
+                    // Path exists but is not a regular file; omit without pruning DB row.
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let parent_exists = clip_path.parent().map(|p| p.exists()).unwrap_or(false);
+                    if parent_exists {
+                        stale_ids.push(clip.id);
+                    } else {
+                        // Parent directory is missing (e.g. unmounted external drive);
+                        // preserve the DB entry so history is not wiped.
+                        valid_clips.push(clip);
+                    }
+                }
+                Err(e) => {
+                    // Transient I/O or permission error — preserve DB history.
+                    eprintln!(
+                        "[controller] Could not inspect clip {}: {}",
+                        clip_path.display(),
+                        e
+                    );
+                    valid_clips.push(clip);
+                }
+            }
+        }
+
+        if !stale_ids.is_empty() {
+            if let Err(e) = self.store.delete_clips(&stale_ids) {
+                eprintln!("[controller] Failed to prune stale clip entries: {}", e);
+            }
+        }
+
+        Ok(valid_clips)
     }
 
     /// Return all saved clips for the currently loaded video.
     ///
-    /// Returns an empty vec if no video is loaded. Automatically removes
-    /// clips whose files have been deleted or moved and updates clip_count.
+    /// Returns an empty vec if no video is loaded. Automatically prunes clips
+    /// confirmed deleted from an existing directory and updates `clip_count`.
     pub fn get_clips(&mut self) -> AppResult<Vec<Clip>> {
-        if let Some(video_path) = &self.current_video {
-            let video_path_str = video_path.to_str().ok_or_else(|| {
-                AppError::Clip("Video path contains non-UTF8 characters".to_string())
-            })?;
-            let clips = self.store.get_clips_for_video(video_path_str)?;
-
-            // Filter out clips whose files no longer exist on disk
-            let mut valid_clips = Vec::new();
-            for clip in clips {
-                let clip_path = std::path::Path::new(&clip.clip_path);
-                // Check if file exists and is accessible
-                if clip_path.exists() && clip_path.is_file() {
-                    valid_clips.push(clip);
-                } else {
-                    // Remove stale entry from database
-                    let _ = self.store.delete_clip(clip.id);
-                }
-            }
+        if let Some(video_path) = self.current_video.clone() {
+            let valid_clips = self.fetch_clips_for_video(&video_path)?;
 
             // NOTE: clip numbering is NOT derived from clip_count. It is
             // derived from the highest existing clip file on disk in
@@ -149,13 +234,82 @@ impl Controller {
         }
     }
 
-    /// Delete a clip by ID — removes the file from disk and the DB entry.
-    pub fn delete_clip(&self, id: i64, clip_path: &str) -> AppResult<()> {
-        // Delete the file from disk (ignore errors if already gone)
-        let _ = std::fs::remove_file(clip_path);
-        // Remove from database
+    /// Delete a clip by ID — looks up the authoritative clip path in SQLite,
+    /// removes that file from disk (ignoring only `NotFound`), then deletes
+    /// the DB row.
+    pub fn delete_clip(&self, id: i64) -> AppResult<()> {
+        let Some(clip) = self.store.get_clip_by_id(id)? else {
+            return Ok(());
+        };
+
+        match std::fs::remove_file(&clip.clip_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "[controller] Failed to remove clip file {}: {}",
+                    clip.clip_path, e
+                );
+                return Err(AppError::Io(e));
+            }
+        }
+
         self.store.delete_clip(id)
     }
+}
+
+/// Probe directory writability using a unique `create_new(true)` temporary file
+/// so we never truncate or unlink any user file (such as an existing `.write_test`)
+/// or follow an existing symlink.
+fn verify_dir_writable(output_dir: &Path) -> AppResult<()> {
+    let pid = std::process::id();
+    let seq = WRITE_PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut last_err = None;
+    for attempt in 0..8u32 {
+        let probe_path = output_dir.join(format!(
+            ".jorja_write_probe_{}_{}_{}_{}",
+            pid, seq, nanos, attempt
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path)
+        {
+            Ok(file) => {
+                drop(file);
+                if let Err(e) = std::fs::remove_file(&probe_path) {
+                    eprintln!(
+                        "[controller] Failed to clean up write probe {}: {}",
+                        probe_path.display(),
+                        e
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return Err(AppError::Validation(format!(
+                    "Output directory is not writable: {}",
+                    e
+                )));
+            }
+        }
+    }
+
+    Err(AppError::Validation(format!(
+        "Output directory is not writable: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "could not create probe file".to_string())
+    )))
 }
 
 #[cfg(test)]
@@ -163,74 +317,13 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// Serialize tests that mutate process-global environment variables.
-    /// Rust runs tests in parallel by default; without this, an env-mutating
-    /// test can race against other tests that read the same variable
-    /// (e.g. anything calling app_config_dir, which reads XDG_CONFIG_HOME).
-    ///
-    /// Uses tokio's async-aware Mutex so the guard can be held across `.await`
-    /// points (clippy flags holding a std Mutex across an await). Wrapped in
-    /// OnceLock because `tokio::sync::Mutex::new` is not const.
-    async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
-        static ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        ENV_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await
-    }
-
-    /// RAII guard that restores the previous value of an env var on drop.
-    /// Used so env-mutating tests never leak their changes to the rest of the
-    /// test process, even if they panic.
-    struct EnvVarGuard {
-        key: String,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set<K: Into<String>, V: AsRef<std::ffi::OsStr>>(key: K, value: V) -> Self {
-            let key = key.into();
-            let previous = std::env::var_os(&key);
-            std::env::set_var(&key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(val) => std::env::set_var(&self.key, val),
-                None => std::env::remove_var(&self.key),
-            }
-        }
-    }
-
     fn create_test_controller() -> (Controller, TempDir) {
         let temp_dir = TempDir::new().unwrap();
-
-        // Create a unique database for this test
+        let config_path = temp_dir.path().join("config.json");
         let db_path = temp_dir.path().join("test_clips.db");
-        let store = ClipStore::with_path(&db_path).unwrap();
+        let clips_dir = temp_dir.path().join("clips");
 
-        let settings = Settings {
-            buffer_before: 5.0,
-            buffer_after: 5.0,
-            clip_key: "c".to_string(),
-            theme: crate::settings::Theme::Dark,
-            output_dir: None,
-        };
-
-        let controller = Controller {
-            clipper: Clipper::new(5.0, 5.0),
-            settings: settings.clone(),
-            store,
-            current_video: None,
-            clip_count: 0,
-            is_clipping: false,
-            clips_dir: temp_dir.path().join("clips"),
-            last_play_path: None,
-        };
-
+        let controller = Controller::with_paths(config_path, db_path, clips_dir).unwrap();
         (controller, temp_dir)
     }
 
@@ -246,7 +339,7 @@ mod tests {
             output_dir: None,
         };
 
-        let result = controller.update_settings(new_settings.clone());
+        let result = controller.update_settings(new_settings);
         assert!(result.is_ok());
         assert_eq!(controller.settings.buffer_before, 10.0);
         assert_eq!(controller.settings.buffer_after, 15.0);
@@ -266,7 +359,7 @@ mod tests {
         };
 
         let result = controller.update_settings(settings);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(AppError::Validation(_))));
         assert!(result.unwrap_err().to_string().contains("Buffer before"));
 
         let settings = Settings {
@@ -278,8 +371,35 @@ mod tests {
         };
 
         let result = controller.update_settings(settings);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(AppError::Validation(_))));
         assert!(result.unwrap_err().to_string().contains("Buffer before"));
+    }
+
+    #[test]
+    fn test_update_settings_rejects_nan_and_infinity() {
+        let (mut controller, _temp_dir) = create_test_controller();
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let s1 = Settings {
+                buffer_before: bad,
+                ..Settings::default()
+            };
+            assert!(
+                matches!(controller.update_settings(s1), Err(AppError::Validation(_))),
+                "buffer_before={:?} should be rejected",
+                bad
+            );
+
+            let s2 = Settings {
+                buffer_after: bad,
+                ..Settings::default()
+            };
+            assert!(
+                matches!(controller.update_settings(s2), Err(AppError::Validation(_))),
+                "buffer_after={:?} should be rejected",
+                bad
+            );
+        }
     }
 
     #[test]
@@ -295,7 +415,7 @@ mod tests {
         };
 
         let result = controller.update_settings(settings);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(AppError::Validation(_))));
         assert!(result.unwrap_err().to_string().contains("Buffer after"));
     }
 
@@ -312,7 +432,7 @@ mod tests {
         };
 
         let result = controller.update_settings(settings);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(AppError::Validation(_))));
         assert!(result.unwrap_err().to_string().contains("single character"));
     }
 
@@ -329,8 +449,95 @@ mod tests {
         };
 
         let result = controller.update_settings(settings);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(AppError::Validation(_))));
         assert!(result.unwrap_err().to_string().contains("single character"));
+    }
+
+    #[test]
+    fn test_update_settings_rejects_control_whitespace_and_open_key() {
+        let (mut controller, _temp_dir) = create_test_controller();
+
+        for bad_key in ["\n", "\t", "\0", "\x1b", " ", "o", "O"] {
+            let settings = Settings {
+                clip_key: bad_key.to_string(),
+                ..Settings::default()
+            };
+            assert!(
+                matches!(
+                    controller.update_settings(settings),
+                    Err(AppError::Validation(_))
+                ),
+                "clip_key={:?} should be rejected",
+                bad_key
+            );
+        }
+
+        // Single non-ASCII scalar should be accepted
+        let unicode_ok = Settings {
+            clip_key: "é".to_string(),
+            ..Settings::default()
+        };
+        assert!(controller.update_settings(unicode_ok).is_ok());
+    }
+
+    #[test]
+    fn test_update_settings_normalizes_empty_and_whitespace_output_dir() {
+        let (mut controller, _temp_dir) = create_test_controller();
+
+        for raw in ["", "   ", "\t "] {
+            let settings = Settings {
+                output_dir: Some(PathBuf::from(raw)),
+                ..Settings::default()
+            };
+            assert!(controller.update_settings(settings).is_ok());
+            assert_eq!(controller.settings.output_dir, None);
+        }
+    }
+
+    #[test]
+    fn test_update_settings_preserves_existing_dot_write_test_file() {
+        let (mut controller, temp_dir) = create_test_controller();
+        let output_dir = temp_dir.path().join("out");
+        std::fs::create_dir_all(&output_dir).unwrap();
+
+        let sentinel = output_dir.join(".write_test");
+        std::fs::write(&sentinel, "do not touch").unwrap();
+
+        let settings = Settings {
+            output_dir: Some(output_dir),
+            ..Settings::default()
+        };
+        controller.update_settings(settings).unwrap();
+
+        assert!(sentinel.exists(), ".write_test must not be deleted");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do not touch");
+    }
+
+    #[test]
+    fn test_update_settings_save_failure_does_not_mutate_state() {
+        let (mut controller, temp_dir) = create_test_controller();
+        // Point config_path at an existing directory so rename/save fails
+        let bad_config = temp_dir.path().join("config_is_a_dir");
+        std::fs::create_dir_all(&bad_config).unwrap();
+        controller.config_path = bad_config;
+
+        let new_settings = Settings {
+            buffer_before: 25.0,
+            buffer_after: 30.0,
+            clip_key: "z".to_string(),
+            output_dir: None,
+            theme: crate::settings::Theme::Light,
+        };
+
+        let result = controller.update_settings(new_settings);
+        assert!(result.is_err());
+
+        // Neither settings nor clipper should have been mutated
+        assert_eq!(controller.settings.buffer_before, 5.0);
+        assert_eq!(controller.settings.buffer_after, 5.0);
+        assert_eq!(controller.settings.clip_key, "c");
+        assert_eq!(controller.clipper.buffer_before, 5.0);
+        assert_eq!(controller.clipper.buffer_after, 5.0);
     }
 
     #[test]
@@ -346,7 +553,7 @@ mod tests {
         };
 
         let result = controller.update_settings(settings);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(AppError::Validation(_))));
         assert!(result.unwrap_err().to_string().contains("does not exist"));
     }
 
@@ -370,7 +577,6 @@ mod tests {
     fn test_update_settings_output_dir_not_a_directory() {
         let (mut controller, temp_dir) = create_test_controller();
 
-        // Create a file (not a directory)
         let file_path = temp_dir.path().join("not_a_dir.txt");
         std::fs::write(&file_path, "content").unwrap();
 
@@ -383,7 +589,7 @@ mod tests {
         };
 
         let result = controller.update_settings(settings);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(AppError::Validation(_))));
         assert!(result.unwrap_err().to_string().contains("not a directory"));
     }
 
@@ -391,7 +597,6 @@ mod tests {
     fn test_update_settings_output_dir_not_writable() {
         let (mut controller, temp_dir) = create_test_controller();
 
-        // Create a directory without write permissions
         let readonly_dir = temp_dir.path().join("readonly");
         std::fs::create_dir(&readonly_dir).unwrap();
 
@@ -412,7 +617,6 @@ mod tests {
 
         let result = controller.update_settings(settings);
 
-        // Restore permissions for cleanup
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -422,13 +626,12 @@ mod tests {
 
         #[cfg(unix)]
         {
-            assert!(result.is_err());
+            assert!(matches!(result, Err(AppError::Validation(_))));
             assert!(result.unwrap_err().to_string().contains("not writable"));
         }
 
         #[cfg(not(unix))]
         {
-            // On non-Unix, just ensure it doesn't panic
             let _ = result;
         }
     }
@@ -445,32 +648,19 @@ mod tests {
     fn test_delete_clip_removes_file_and_db_entry() {
         let (controller, temp_dir) = create_test_controller();
 
-        // Create a test clip file
         let clip_file = temp_dir.path().join("test_clip.mp4");
         std::fs::write(&clip_file, "fake video data").unwrap();
         assert!(clip_file.exists());
 
-        // Add clip to database
         let video_path = "/test/video.mp4";
-        controller
+        let clip = controller
             .store
             .add_clip(video_path, clip_file.to_str().unwrap(), 10.0, 20.0)
             .unwrap();
 
-        // Get the clip ID
-        let clips = controller.store.get_clips_for_video(video_path).unwrap();
-        assert_eq!(clips.len(), 1);
-        let clip_id = clips[0].id;
+        controller.delete_clip(clip.id).unwrap();
 
-        // Delete the clip
-        controller
-            .delete_clip(clip_id, clip_file.to_str().unwrap())
-            .unwrap();
-
-        // File should be removed
         assert!(!clip_file.exists());
-
-        // DB entry should be removed
         let remaining = controller.store.get_clips_for_video(video_path).unwrap();
         assert_eq!(remaining.len(), 0);
     }
@@ -479,30 +669,45 @@ mod tests {
     fn test_delete_clip_handles_missing_file() {
         let (controller, _temp_dir) = create_test_controller();
 
-        // Add clip with nonexistent file path
         let video_path = "/test/video.mp4";
-        controller
+        let clip = controller
             .store
             .add_clip(video_path, "/nonexistent/clip.mp4", 10.0, 20.0)
             .unwrap();
 
-        let clips = controller.store.get_clips_for_video(video_path).unwrap();
-        let clip_id = clips[0].id;
-
-        // Delete should succeed even if file doesn't exist
-        let result = controller.delete_clip(clip_id, "/nonexistent/clip.mp4");
+        let result = controller.delete_clip(clip.id);
         assert!(result.is_ok());
 
-        // DB entry should be removed
         let remaining = controller.store.get_clips_for_video(video_path).unwrap();
         assert_eq!(remaining.len(), 0);
+    }
+
+    #[test]
+    fn test_delete_clip_preserves_db_row_on_fs_error() {
+        let (controller, temp_dir) = create_test_controller();
+
+        // Point clip_path at a directory so `std::fs::remove_file` fails with a real FS error
+        let dir_path = temp_dir.path().join("cannot_unlink_dir");
+        std::fs::create_dir(&dir_path).unwrap();
+
+        let video_path = "/test/video.mp4";
+        let clip = controller
+            .store
+            .add_clip(video_path, dir_path.to_str().unwrap(), 10.0, 20.0)
+            .unwrap();
+
+        let result = controller.delete_clip(clip.id);
+        assert!(result.is_err(), "FS error must be propagated");
+
+        // DB row must remain intact when file removal fails
+        let fetched = controller.store.get_clip_by_id(clip.id).unwrap();
+        assert!(fetched.is_some());
     }
 
     #[test]
     fn test_get_clips_with_video_loaded() {
         let (mut controller, temp_dir) = create_test_controller();
 
-        // Create test video and clip files
         let video_file = temp_dir.path().join("test_video.mp4");
         let clip1_file = temp_dir.path().join("clip1.mp4");
         let clip2_file = temp_dir.path().join("clip2.mp4");
@@ -511,10 +716,8 @@ mod tests {
         std::fs::write(&clip1_file, "clip1 data").unwrap();
         std::fs::write(&clip2_file, "clip2 data").unwrap();
 
-        // Set current video
         controller.current_video = Some(video_file.clone());
 
-        // Add clips to database
         controller
             .store
             .add_clip(
@@ -535,7 +738,6 @@ mod tests {
             )
             .unwrap();
 
-        // Get clips should return both
         let clips = controller.get_clips().unwrap();
         assert_eq!(clips.len(), 2);
         assert_eq!(controller.clip_count, 2);
@@ -545,21 +747,17 @@ mod tests {
     fn test_get_clips_filters_missing_files() {
         let (mut controller, temp_dir) = create_test_controller();
 
-        // Create test video
         let video_file = temp_dir.path().join("test_video.mp4");
         std::fs::write(&video_file, "fake video").unwrap();
 
-        // Create only one clip file
         let clip1_file = temp_dir.path().join("clip1.mp4");
         std::fs::write(&clip1_file, "clip1 data").unwrap();
 
-        // Second clip file doesn't exist
+        // Parent directory exists, file does not -> should be pruned
         let clip2_file = temp_dir.path().join("clip2_missing.mp4");
 
-        // Set current video
         controller.current_video = Some(video_file.clone());
 
-        // Add both clips to database
         controller
             .store
             .add_clip(
@@ -580,13 +778,11 @@ mod tests {
             )
             .unwrap();
 
-        // Get clips should only return the one with existing file
         let clips = controller.get_clips().unwrap();
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].clip_path, clip1_file.to_str().unwrap());
         assert_eq!(controller.clip_count, 1);
 
-        // Missing clip should be removed from database
         let remaining = controller
             .store
             .get_clips_for_video(video_file.to_str().unwrap())
@@ -594,27 +790,60 @@ mod tests {
         assert_eq!(remaining.len(), 1);
     }
 
-    #[tokio::test]
-    async fn test_controller_new_creates_clips_directory() {
-        // This test mutates a process-global env var (XDG_CONFIG_HOME). Other
-        // tests in the crate call app_config_dir() and would observe this
-        // value if it leaked. Use ENV_LOCK to serialize against any other
-        // env-mutating test, and EnvVarGuard to restore the prior value.
-        let _env_lock = env_lock().await;
-        let temp_dir = tempfile::tempdir().unwrap();
-        let _guard = EnvVarGuard::set("XDG_CONFIG_HOME", temp_dir.path());
+    #[test]
+    fn test_get_clips_does_not_prune_when_parent_dir_missing() {
+        let (mut controller, temp_dir) = create_test_controller();
 
-        let controller = Controller::new().await.unwrap();
+        let video_file = temp_dir.path().join("test_video.mp4");
+        std::fs::write(&video_file, "fake video").unwrap();
 
-        // Controller should be created successfully
+        // Parent directory does not exist (simulating an unmounted external drive)
+        let unmounted_clip = temp_dir
+            .path()
+            .join("unmounted_drive")
+            .join("clip_on_nas.mp4");
+
+        controller.current_video = Some(video_file.clone());
+        controller
+            .store
+            .add_clip(
+                video_file.to_str().unwrap(),
+                unmounted_clip.to_str().unwrap(),
+                10.0,
+                20.0,
+            )
+            .unwrap();
+
+        let clips = controller.get_clips().unwrap();
+        assert_eq!(clips.len(), 1);
+
+        // Entry must NOT have been pruned from SQLite
+        let stored = controller
+            .store
+            .get_clips_for_video(video_file.to_str().unwrap())
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+    }
+
+    #[test]
+    fn test_controller_with_paths_creates_clips_directory_and_recovers_corrupt_config() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.json");
+        let db_path = temp_dir.path().join("clips.db");
+        let clips_dir = temp_dir.path().join("clips");
+
+        // Write corrupt JSON before constructing Controller
+        std::fs::write(&config_path, "{ broken json").unwrap();
+
+        let controller = Controller::with_paths(config_path, db_path, clips_dir.clone()).unwrap();
+
         assert_eq!(controller.clip_count, 0);
         assert!(controller.last_play_path.is_none());
-        assert!(!controller.is_clipping);
+        assert!(!controller.is_clipping());
         assert!(controller.current_video.is_none());
-
-        // Clips directory should exist
-        assert!(controller.clips_dir.exists());
-        assert!(controller.clips_dir.is_dir());
+        assert_eq!(controller.settings, Settings::default());
+        assert!(clips_dir.exists());
+        assert!(clips_dir.is_dir());
     }
 
     #[test]
@@ -622,7 +851,7 @@ mod tests {
         let (controller, _temp_dir) = create_test_controller();
 
         assert_eq!(controller.clip_count, 0);
-        assert!(!controller.is_clipping);
+        assert!(!controller.is_clipping());
         assert!(controller.current_video.is_none());
         assert_eq!(controller.settings.buffer_before, 5.0);
         assert_eq!(controller.settings.buffer_after, 5.0);

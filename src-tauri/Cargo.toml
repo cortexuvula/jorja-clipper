@@ -2,7 +2,7 @@
 name = "jorja-clipper"
 version = "0.6.2"
 description = "Cross-platform desktop app for instant sports highlight extraction"
-authors = ["you"]
+authors = ["Jorja Clipper Contributors"]
 edition = "2021"
 
 [build-dependencies]
@@ -12,11 +12,10 @@ tauri-build = { version = "2.0", features = [] }
 tao = { path = "patches/tao" }
 
 [dependencies]
-tauri = { version = "2.0", features = ["protocol-asset", "unstable", "devtools"] }
-tauri-plugin-shell = "2.0"
+tauri = { version = "2.0", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 thiserror = "1"
 dirs = "5"
@@ -24,10 +23,5 @@ chrono = { version = "0.4", features = ["serde"] }
 tauri-plugin-dialog = "2.7.1"
 tauri-plugin-fs = "2.5.1"
 
-[features]
-default = ["custom-protocol"]
-custom-protocol = ["tauri/custom-protocol"]
-
 [dev-dependencies]
 tempfile = "3.10"
-tauri = { version = "2.0", features = ["protocol-asset", "unstable", "devtools", "test"] }

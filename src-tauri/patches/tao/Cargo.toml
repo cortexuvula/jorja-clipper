@@ -22,7 +22,6 @@ build = false
 include = [
     "/README.md",
     "src/**/*.rs",
-    "examples/**/*.rs",
     "LICENSE*",
 ]
 autolib = false
@@ -78,126 +77,6 @@ x11 = [
 [lib]
 name = "tao"
 path = "src/lib.rs"
-
-[[example]]
-name = "control_flow"
-path = "examples/control_flow.rs"
-
-[[example]]
-name = "cursor"
-path = "examples/cursor.rs"
-
-[[example]]
-name = "cursor_grab"
-path = "examples/cursor_grab.rs"
-
-[[example]]
-name = "custom_events"
-path = "examples/custom_events.rs"
-
-[[example]]
-name = "decorations"
-path = "examples/decorations.rs"
-
-[[example]]
-name = "drag_window"
-path = "examples/drag_window.rs"
-
-[[example]]
-name = "fullscreen"
-path = "examples/fullscreen.rs"
-
-[[example]]
-name = "handling_close"
-path = "examples/handling_close.rs"
-
-[[example]]
-name = "min_max_size"
-path = "examples/min_max_size.rs"
-
-[[example]]
-name = "minimize"
-path = "examples/minimize.rs"
-
-[[example]]
-name = "monitor_list"
-path = "examples/monitor_list.rs"
-
-[[example]]
-name = "mouse_wheel"
-path = "examples/mouse_wheel.rs"
-
-[[example]]
-name = "multithreaded"
-path = "examples/multithreaded.rs"
-
-[[example]]
-name = "multiwindow"
-path = "examples/multiwindow.rs"
-
-[[example]]
-name = "overlay"
-path = "examples/overlay.rs"
-
-[[example]]
-name = "parentwindow"
-path = "examples/parentwindow.rs"
-
-[[example]]
-name = "progress_bar"
-path = "examples/progress_bar.rs"
-
-[[example]]
-name = "reopen_event"
-path = "examples/reopen_event.rs"
-
-[[example]]
-name = "request_redraw"
-path = "examples/request_redraw.rs"
-
-[[example]]
-name = "request_redraw_threaded"
-path = "examples/request_redraw_threaded.rs"
-
-[[example]]
-name = "resizable"
-path = "examples/resizable.rs"
-
-[[example]]
-name = "set_ime_position"
-path = "examples/set_ime_position.rs"
-
-[[example]]
-name = "theme"
-path = "examples/theme.rs"
-
-[[example]]
-name = "timer"
-path = "examples/timer.rs"
-
-[[example]]
-name = "transparent"
-path = "examples/transparent.rs"
-
-[[example]]
-name = "video_modes"
-path = "examples/video_modes.rs"
-
-[[example]]
-name = "window"
-path = "examples/window.rs"
-
-[[example]]
-name = "window_debug"
-path = "examples/window_debug.rs"
-
-[[example]]
-name = "window_icon"
-path = "examples/window_icon.rs"
-
-[[example]]
-name = "window_run_return"
-path = "examples/window_run_return.rs"
 
 [dependencies.bitflags]
 version = "2"
