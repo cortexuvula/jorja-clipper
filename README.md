@@ -29,7 +29,7 @@ Download the installer for your platform from the [releases page](https://github
 
 - **macOS**: `.dmg` installer (Universal: Apple Silicon & Intel)
 - **Windows**: `.msi` or `.exe` installer
-- **Linux**: `.deb` or `.rpm` package
+- **Linux**: `.AppImage`, `.deb`, or `.rpm` package
 
 FFmpeg is bundled with the app - no additional dependencies required.
 

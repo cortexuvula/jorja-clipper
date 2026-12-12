@@ -95,7 +95,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev
+            libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev file patchelf xdg-utils
 
       - name: Install frontend dependencies
         run: npm ci
@@ -109,9 +110,12 @@ jobs:
         run: ./setup-ffmpeg.sh --clean --force --require-checksums
 
       - name: Build app bundle
-        # AppImage bundling requires FUSE which is unavailable in GitHub
-        # runners; build deb and rpm only (most common Linux package formats)
-        run: npx tauri build --bundles deb rpm
+        env:
+          # Run linuxdeploy/appimagetool without FUSE on GitHub runners and avoid
+          # strip crashes on newer ELF sections (.relr.dyn) on Ubuntu 24.04
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          NO_STRIP: true
+        run: npx tauri build --bundles deb rpm appimage
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -120,6 +124,7 @@ jobs:
           path: |
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/rpm/*.rpm
+            src-tauri/target/release/bundle/appimage/*.AppImage
 
   release-macos:
     name: Release macOS
