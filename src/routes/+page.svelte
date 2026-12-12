@@ -58,7 +58,7 @@
   });
 
   function openSettings() {
-    if (isOpening || isClipping) return;
+    if (settingsOpen || isOpening || isClipping) return;
     savedSettings = $state.snapshot(settings);
     settingsSaveError = null;
     settingsOpen = true;
@@ -98,7 +98,7 @@
   }
 
   async function openVideo() {
-    if (isOpening || isClipping) return;
+    if (settingsOpen || isOpening || isClipping) return;
     isOpening = true;
     try {
       const selected = await open({
@@ -150,7 +150,7 @@
   }
 
   async function saveClip() {
-    if (!videoPath || isOpening || isClipping) return;
+    if (settingsOpen || !videoPath || isOpening || isClipping) return;
     isClipping = true;
     try {
       const result = await api.saveClip(position, duration);
@@ -169,7 +169,7 @@
   }
 
   async function deleteClip(clip: Clip) {
-    if (deletingIds.has(clip.id)) return;
+    if (settingsOpen || deletingIds.has(clip.id)) return;
     deletingIds = new Set([...deletingIds, clip.id]);
     try {
       await api.deleteClip(clip.id);
@@ -251,7 +251,7 @@
 </script>
 
 <div class="main-layout" data-theme={settings.theme}>
-  <div class="video-section">
+  <div class="video-section" inert={settingsOpen}>
     <div class="video-wrapper">
       <VideoPlayer
         {videoPath}
@@ -283,7 +283,7 @@
     {/if}
   </div>
 
-  <div class="clips-section">
+  <div class="clips-section" inert={settingsOpen}>
     <h2>Saved Clips ({clips.length})</h2>
     {#if clips.length === 0}
       <p class="placeholder">
@@ -381,13 +381,14 @@
 
   .main-layout {
     display: grid;
-    grid-template-columns: 2fr 1fr;
-    grid-template-rows: 1fr;
+    grid-template-columns: minmax(0, 2fr) minmax(14rem, 1fr);
+    grid-template-rows: minmax(18rem, 1fr);
     height: 100vh;
-    gap: 1rem;
-    padding: 1rem;
+    height: 100dvh;
+    gap: clamp(0.5rem, 2vw, 1rem);
+    padding: clamp(0.5rem, 2vw, 1rem);
     color: var(--text-primary);
-    overflow: hidden;
+    overflow: auto;
     box-sizing: border-box;
     transition: background 0.3s ease;
     background: var(--bg-primary);
@@ -397,6 +398,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
+    min-width: 0;
     min-height: 0;
     overflow: hidden;
   }
@@ -409,9 +411,13 @@
 
   .controls {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
     flex-shrink: 0;
-    padding-left: 0.5rem;
+  }
+
+  .controls button {
+    flex: 1 1 auto;
   }
 
   button {
@@ -428,6 +434,11 @@
     background: var(--bg-tertiary);
   }
 
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
   button:disabled {
     opacity: 0.5;
     cursor: not-allowed;
@@ -437,6 +448,7 @@
     color: var(--text-secondary);
     font-size: 0.9rem;
     flex-shrink: 0;
+    overflow-wrap: anywhere;
   }
 
   .clips-section {
@@ -446,12 +458,13 @@
     padding: 1rem;
     border-radius: 4px;
     overflow: hidden;
+    min-width: 0;
     min-height: 0;
   }
 
   .clips-section h2 {
     flex-shrink: 0;
-    margin-bottom: 1rem;
+    margin: 0 0 1rem;
     color: var(--accent);
   }
 
@@ -516,6 +529,7 @@
     font-size: 0.8rem;
     color: var(--text-secondary);
     margin-top: 0.25rem;
+    overflow-wrap: anywhere;
   }
 
   .toast {
@@ -524,6 +538,11 @@
     left: 50%;
     transform: translateX(-50%);
     padding: 0.75rem 1.5rem;
+    width: max-content;
+    max-width: calc(100vw - 2rem);
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+    pointer-events: none;
     border-radius: 6px;
     font-size: 0.9rem;
     z-index: 10050;
@@ -538,6 +557,13 @@
   .toast-error {
     background: #9b2226;
     color: #fec89a;
+  }
+
+  @media (max-width: 48rem) {
+    .main-layout {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(16rem, 3fr) minmax(10rem, 2fr);
+    }
   }
 
   @keyframes fadeIn {

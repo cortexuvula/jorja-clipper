@@ -310,12 +310,15 @@
         <p class="progress-text">{conversionProgress.toFixed(0)}%</p>
       </div>
     </div>
-  {:else if videoPath}
+  {/if}
+  <!-- Keep the current player mounted so a failed conversion preserves its position. -->
+  {#if videoPath}
     {#if activeStreamUrl}
       <video
         bind:this={videoElement}
         src={activeStreamUrl}
         controls
+        inert={isConverting || isOpening}
         onloadedmetadata={onLoadedMetadata}
         ontimeupdate={onTimeUpdate}
         onplay={() => { paused = false; playbackError = null; }}
@@ -327,16 +330,16 @@
         <track kind="captions" />
       </video>
     {/if}
-    {#if playbackError}
+    {#if playbackError && !isConverting}
       <div class="playback-error-overlay" role="alert">
         <p class="playback-error-title">Playback Error</p>
         <p class="playback-error-message">{playbackError}</p>
-        <button type="button" class="retry-button" onclick={retryPlayback} disabled={isRetrying}>
+        <button type="button" class="retry-button" onclick={retryPlayback} disabled={isRetrying || isOpening}>
           {isRetrying ? 'Retrying...' : 'Retry'}
         </button>
       </div>
-    {:else if paused && activeStreamUrl}
-      <button type="button" class="play-button" onclick={togglePlayPause} aria-label="Play">
+    {:else if paused && activeStreamUrl && !isConverting}
+      <button type="button" class="play-button" onclick={togglePlayPause} aria-label="Play" disabled={isOpening}>
         <svg width="48" height="48" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
           <polygon points="5 3 19 12 5 21 5 3"></polygon>
         </svg>
@@ -390,30 +393,37 @@
     align-items: center;
     justify-content: center;
     z-index: 10;
+    padding: 1rem;
+    overflow-y: auto;
+    box-sizing: border-box;
   }
 
   .conversion-info {
     text-align: center;
     color: #e0e0e0;
-    max-width: 400px;
-    padding: 2rem;
+    width: 100%;
+    max-width: 25rem;
+    flex-shrink: 0;
+    margin: auto;
   }
 
   .conversion-info svg {
-    margin-bottom: 1rem;
+    width: 2rem;
+    height: 2rem;
+    margin-bottom: 0.5rem;
     opacity: 0.7;
   }
 
   .conversion-title {
     font-size: 1.25rem;
     font-weight: 600;
-    margin-bottom: 0.5rem;
+    margin: 0 0 0.5rem;
   }
 
   .conversion-subtitle {
     font-size: 0.875rem;
     color: #888;
-    margin-bottom: 2rem;
+    margin: 0 0 1rem;
   }
 
   .progress-bar {
@@ -434,6 +444,7 @@
   .progress-text {
     font-size: 0.875rem;
     color: #888;
+    margin: 0.5rem 0 0;
   }
 
   .playback-error-overlay {
@@ -443,18 +454,20 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
     text-align: center;
-    padding: 2rem;
+    padding: clamp(1rem, 3vw, 2rem);
     color: #e0e0e0;
     z-index: 8;
+    overflow-y: auto;
   }
 
   .playback-error-title {
     font-size: 1.2rem;
     font-weight: 600;
     color: var(--accent, #e94560);
-    margin: 0 0 0.5rem;
+    margin: auto 0 0.5rem;
+    flex-shrink: 0;
   }
 
   .playback-error-message {
@@ -463,6 +476,7 @@
     margin: 0 0 1.5rem;
     max-width: 420px;
     word-break: break-word;
+    flex-shrink: 0;
   }
 
   .retry-button {
@@ -473,6 +487,8 @@
     border-radius: 4px;
     font-size: 0.95rem;
     cursor: pointer;
+    flex-shrink: 0;
+    margin-bottom: auto;
   }
 
   .retry-button:hover:not(:disabled) {
@@ -487,6 +503,10 @@
   .placeholder {
     text-align: center;
     color: #666;
+    max-height: 100%;
+    padding: 1rem;
+    overflow-y: auto;
+    box-sizing: border-box;
   }
 
   .placeholder svg {
@@ -524,6 +544,11 @@
 
   .play-button:hover {
     background: rgba(0, 0, 0, 0.8);
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--accent, #e94560);
+    outline-offset: 2px;
   }
 
   .play-button svg {

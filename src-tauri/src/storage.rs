@@ -66,7 +66,7 @@ impl ClipStore {
     }
 
     fn init_schema_internal(&self) -> AppResult<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Storage(e.to_string()))?;
@@ -92,7 +92,39 @@ impl ClipStore {
             conn.pragma_update(None, "user_version", 1i64)?;
         }
 
+        if user_version < 2 {
+            // Older versions could reuse a missing file's path while its history
+            // row still existed. Keep the newest record for that file and prevent
+            // future aliases, without removing any files from disk.
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM clips WHERE id NOT IN
+                 (SELECT MAX(id) FROM clips GROUP BY clip_path)",
+                [],
+            )?;
+            tx.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_clips_path ON clips(clip_path)",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", 2i64)?;
+            tx.commit()?;
+        }
+
         Ok(())
+    }
+
+    /// A history row reserves its output path even if the file is temporarily
+    /// missing. Query directly so corrupt timestamps cannot hide reservations.
+    pub fn contains_clip_path(&self, clip_path: &str) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clips WHERE clip_path = ?1)",
+            params![clip_path],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn add_clip(
@@ -352,7 +384,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
 
         let idx_count: i64 = conn
             .query_row(
@@ -363,6 +395,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx_count, 1);
+    }
+
+    #[test]
+    fn test_duplicate_clip_paths_are_rejected() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = ClipStore::with_path(&temp_dir.path().join("test.db")).unwrap();
+        let original = store.add_clip("/video.mp4", "/clip.mp4", 1.0, 2.0).unwrap();
+
+        assert!(store.contains_clip_path("/clip.mp4").unwrap());
+        assert!(!store.contains_clip_path("/unused.mp4").unwrap());
+        assert!(store
+            .add_clip("/other-video.mp4", "/clip.mp4", 3.0, 4.0)
+            .is_err());
+        assert_eq!(
+            store
+                .get_clip_by_id(original.id)
+                .unwrap()
+                .unwrap()
+                .start_time,
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_migration_keeps_newest_record_for_reused_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("legacy.db");
+        let clip_path = temp_dir.path().join("clip.mp4");
+        std::fs::write(&clip_path, "new highlight").unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    video_path TEXT NOT NULL,
+                    clip_path TEXT NOT NULL,
+                    start_time REAL NOT NULL,
+                    end_time REAL NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX idx_clips_video_path_created
+                    ON clips(video_path, created_at DESC, id DESC);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            for start in [1.0, 30.0] {
+                conn.execute(
+                    "INSERT INTO clips (video_path, clip_path, start_time, end_time, created_at)
+                     VALUES ('/video.mp4', ?1, ?2, ?3, '2026-01-01T00:00:00Z')",
+                    params![clip_path.to_str().unwrap(), start, start + 5.0],
+                )
+                .unwrap();
+            }
+        }
+
+        let store = ClipStore::with_path(&db_path).unwrap();
+        let clips = store.get_clips_for_video("/video.mp4").unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, 2);
+        assert_eq!(clips[0].start_time, 30.0);
+        assert!(store.get_clip_by_id(1).unwrap().is_none());
+        assert_eq!(
+            std::fs::read_to_string(&clip_path).unwrap(),
+            "new highlight"
+        );
+        assert!(store
+            .add_clip("/video.mp4", clip_path.to_str().unwrap(), 50.0, 55.0)
+            .is_err());
     }
 
     #[test]
@@ -575,6 +675,7 @@ mod tests {
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].id, valid.id);
         assert_eq!(clips[0].clip_path, "/test/valid_clip.mp4");
+        assert!(store.contains_clip_path("/test/corrupt_clip.mp4").unwrap());
     }
 
     #[test]

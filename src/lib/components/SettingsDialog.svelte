@@ -36,6 +36,8 @@
   let modalEl = $state<HTMLDivElement | undefined>(undefined);
   let confirmEl = $state<HTMLDivElement | undefined>(undefined);
   let wasOpen = false;
+  let opener: HTMLElement | null = null;
+  let discardOpener: HTMLElement | null = null;
 
   function settingsSignature(s: Settings): string {
     return JSON.stringify({
@@ -53,18 +55,26 @@
 
   // Capture a snapshot only on the false -> true transition of `open` using
   // untrack() so field edits don't re-run this effect and overwrite snapshot.
-  $effect(() => {
+  $effect.pre(() => {
     if (open && !wasOpen) {
+      // Capture focus before the page's controls become inert.
+      opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       snapshot = untrack(() => settingsSignature(settings));
       pendingDiscard = false;
       validationErrors = {};
       saveError = null;
       tick().then(() => {
-        modalEl?.focus();
+        if (open) modalEl?.focus();
       });
     } else if (!open && wasOpen) {
       pendingDiscard = false;
       validationErrors = {};
+      discardOpener = null;
+      const focusTarget = opener;
+      opener = null;
+      tick().then(() => {
+        if (!open && focusTarget?.isConnected) focusTarget.focus();
+      });
     }
     wasOpen = open;
   });
@@ -116,7 +126,7 @@
   }
 
   async function save() {
-    if (isSaving) return;
+    if (isSaving || pendingDiscard) return;
 
     saveError = null;
     if (!validate()) return;
@@ -147,11 +157,12 @@
   // Attempt to close the dialog. If there are unsaved changes, surface an
   // in-app confirmation instead of discarding immediately.
   function requestCancel() {
-    if (isSaving) return;
+    if (isSaving || pendingDiscard) return;
     if (hasUnsavedChanges()) {
+      discardOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       pendingDiscard = true;
       tick().then(() => {
-        confirmEl?.focus();
+        if (open && pendingDiscard) confirmEl?.focus();
       });
     } else {
       doCancel();
@@ -170,13 +181,48 @@
   // Keep editing — dismiss the discard confirmation.
   function keepEditing() {
     pendingDiscard = false;
+    const focusTarget = discardOpener;
+    discardOpener = null;
     tick().then(() => {
-      modalEl?.focus();
+      if (!open || pendingDiscard) return;
+      if (focusTarget?.isConnected && modalEl?.contains(focusTarget)) {
+        focusTarget.focus();
+      } else {
+        modalEl?.focus();
+      }
     });
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (!open || e.key !== 'Escape') return;
+    if (!open) return;
+    if (e.key === 'Tab') {
+      const dialog = pendingDiscard ? confirmEl : modalEl;
+      if (!dialog) {
+        e.preventDefault();
+        return;
+      }
+      const focusable = [...dialog.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+      )].filter(element => !element.closest('[inert]') && element.getClientRects().length > 0);
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!first) {
+        e.preventDefault();
+        dialog.focus();
+      } else if (active === dialog || !dialog.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
     if (isSaving) return;
@@ -188,7 +234,7 @@
   }
 
   async function selectDirectory() {
-    if (isSaving) return;
+    if (isSaving || pendingDiscard) return;
     try {
       const selected = await openDialog({
         directory: true,
@@ -205,7 +251,7 @@
   }
 
   function resetToDefaults() {
-    if (isSaving) return;
+    if (isSaving || pendingDiscard) return;
     settings.buffer_before = 5.0;
     settings.buffer_after = 5.0;
     settings.clip_key = 'c';
@@ -235,6 +281,7 @@
       aria-modal="true"
       aria-labelledby="settings-dialog-title"
       tabindex="-1"
+      inert={pendingDiscard}
     >
       <h2 id="settings-dialog-title">Settings</h2>
 
@@ -374,16 +421,21 @@
     align-items: center;
     justify-content: center;
     z-index: 9999;
+    padding: clamp(0.5rem, 2vw, 1rem);
+    box-sizing: border-box;
   }
 
   .modal {
     background: var(--bg-primary);
-    padding: 2rem;
+    padding: clamp(1rem, 4vw, 2rem);
     border-radius: 8px;
-    min-width: 400px;
-    max-width: 90vw;
-    max-height: 90vh;
+    width: 32rem;
+    min-width: 0;
+    min-height: 0;
+    max-width: 100%;
+    max-height: 100%;
     overflow-y: auto;
+    overscroll-behavior: contain;
     box-sizing: border-box;
     position: relative;
     z-index: 10000;
@@ -449,9 +501,14 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
     justify-content: flex-end;
     margin-top: 2rem;
+  }
+
+  .actions button {
+    flex: 1 1 auto;
   }
 
   button {
@@ -468,6 +525,11 @@
     background: var(--bg-tertiary);
   }
 
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
   button:disabled {
     opacity: 0.5;
     cursor: not-allowed;
@@ -480,6 +542,7 @@
 
   .input-group input {
     flex: 1;
+    min-width: 0;
   }
 
   .btn-secondary {
@@ -514,7 +577,7 @@
     align-items: center;
     justify-content: center;
     z-index: 10001;
-    padding: 1rem;
+    padding: clamp(0.5rem, 2vw, 1rem);
     box-sizing: border-box;
   }
 
@@ -522,9 +585,15 @@
     background: var(--bg-primary);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 1.5rem 2rem;
+    padding: clamp(1rem, 4vw, 2rem);
     max-width: 360px;
     width: 100%;
+    min-width: 0;
+    min-height: 0;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
     text-align: center;
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
     outline: none;
@@ -545,6 +614,7 @@
 
   .confirm-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
     justify-content: center;
   }

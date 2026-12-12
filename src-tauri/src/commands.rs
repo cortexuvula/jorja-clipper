@@ -95,80 +95,70 @@ async fn open_video_logic_with_timeout(
     let source_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
 
     // Phase 1: Quick check, generation bump, and cancel any prior conversion
-    let (generation, needs_conversion, clips_dir) = {
+    let (generation, clips_dir) = {
         let mut ctrl = controller.lock().await;
         ctrl.open_generation = ctrl.open_generation.wrapping_add(1);
         let generation = ctrl.open_generation;
         if let Some(prev_abort) = ctrl.active_conversion_abort.take() {
             prev_abort.abort();
         }
-        let needs = !Converter::is_web_compatible(&source_path);
-        (generation, needs, ctrl.clips_dir.clone())
+        (generation, ctrl.clips_dir.clone())
     }; // Lock released here
 
-    // Phase 2: Conversion + duration probing (no lock held — other commands can proceed)
-    let (play_path, converted) = if !needs_conversion {
-        drop(progress_tx);
-        (source_path.clone(), false)
-    } else {
-        let timeout_tx = progress_tx.clone();
-        let source_for_task = source_path.clone();
-        let mut conv_task = AbortOnDrop::new(tokio::task::spawn(async move {
-            Converter::convert_to_mp4(&source_for_task, &clips_dir, progress_tx).await
-        }));
+    // Phase 2: Codec probing, conversion, and duration probing all run without
+    // the controller lock and share cancellation/timeout handling. An MP4
+    // container alone does not guarantee that its streams are web-compatible.
+    let timeout_tx = progress_tx.clone();
+    let source_for_task = source_path.clone();
+    let mut media_task = AbortOnDrop::new(tokio::task::spawn(async move {
+        let converted = !Converter::can_play_directly(&source_for_task).await?;
+        let play_path = if converted {
+            Converter::convert_to_mp4(&source_for_task, &clips_dir, progress_tx).await?
+        } else {
+            drop(progress_tx);
+            source_for_task
+        };
+        // Probe the file actually played, since source containers may lack a
+        // duration even when the converted MP4 has one.
+        let duration = Converter::get_duration(&play_path).await?;
+        Ok::<_, crate::error::AppError>((play_path, converted, duration))
+    }));
 
-        // Register abort handle unless a newer open_video already superseded us
-        {
-            let mut ctrl = controller.lock().await;
-            if ctrl.open_generation != generation {
-                drop(conv_task);
-                drop(timeout_tx);
-                return Err("Video open superseded by newer request".to_string());
-            }
-            ctrl.active_conversion_abort = Some(conv_task.abort_handle());
+    // Register abort handle unless a newer open_video already superseded us.
+    {
+        let mut ctrl = controller.lock().await;
+        if ctrl.open_generation != generation {
+            return Err("Video open superseded by newer request".to_string());
         }
+        ctrl.active_conversion_abort = Some(media_task.abort_handle());
+    }
 
-        let converted_path =
-            match tokio::time::timeout(conversion_timeout, &mut conv_task.handle).await {
-                Ok(Ok(Ok(converted_path))) => converted_path,
-                Ok(Ok(Err(e))) => {
-                    clear_conversion_abort_if_current(&controller, generation).await;
-                    drop(timeout_tx);
-                    return Err(e.to_string());
+    let (play_path, converted, duration) =
+        match tokio::time::timeout(conversion_timeout, &mut media_task.handle).await {
+            Ok(Ok(Ok(result))) => result,
+            Ok(Ok(Err(e))) => {
+                clear_conversion_abort_if_current(&controller, generation).await;
+                return Err(e.to_string());
+            }
+            Ok(Err(join_err)) => {
+                clear_conversion_abort_if_current(&controller, generation).await;
+                if join_err.is_cancelled() {
+                    return Err("Video open superseded by newer request".to_string());
                 }
-                Ok(Err(join_err)) => {
-                    clear_conversion_abort_if_current(&controller, generation).await;
-                    if join_err.is_cancelled() {
-                        drop(timeout_tx);
-                        return Err("Video open superseded by newer request".to_string());
-                    }
-                    let msg = format!("Video conversion panicked: {:?}", join_err.into_panic());
-                    let _ = timeout_tx.send(ConversionStatus::Failed(msg.clone())).await;
-                    drop(timeout_tx);
-                    return Err(msg);
-                }
-                Err(_) => {
-                    // Abort conversion task immediately so FFmpeg is killed via kill_on_drop
-                    drop(conv_task);
-                    clear_conversion_abort_if_current(&controller, generation).await;
-                    let msg = "Conversion timed out after 4 hours".to_string();
-                    let _ = timeout_tx.send(ConversionStatus::Failed(msg.clone())).await;
-                    drop(timeout_tx);
-                    return Err(msg);
-                }
-            };
-
-        drop(timeout_tx);
-        (converted_path, true)
-    };
-
-    // Probe the file we'll actually play in Phase 2 (with NO controller lock held).
-    // For non-web inputs the source can be a container ffprobe reads inconsistently;
-    // probing the freshly converted MP4 avoids spurious duration errors.
-    let probe_path = if converted { &play_path } else { &source_path };
-    let duration = Converter::get_duration(probe_path)
-        .await
-        .map_err(|e| e.to_string())?;
+                let msg = format!("Video preparation panicked: {:?}", join_err.into_panic());
+                let _ = timeout_tx.send(ConversionStatus::Failed(msg.clone())).await;
+                return Err(msg);
+            }
+            Err(_) => {
+                // Dropping the task aborts probing/conversion and kills FFmpeg.
+                drop(media_task);
+                clear_conversion_abort_if_current(&controller, generation).await;
+                let msg = "Conversion timed out after 4 hours".to_string();
+                let _ = timeout_tx.send(ConversionStatus::Failed(msg.clone())).await;
+                return Err(msg);
+            }
+        };
+    drop(timeout_tx);
 
     // Phase 3: Validate generation, load clips, and start VideoServer BEFORE
     // mutating Controller state so any Phase 3 failure leaves state intact.
@@ -213,8 +203,8 @@ async fn clear_conversion_abort_if_current(controller: &Arc<Mutex<Controller>>, 
 /// Open a video file, converting if necessary for web playback.
 ///
 /// Uses a 3-phase approach to avoid holding the controller lock during conversion:
-/// 1. Quick check (hold lock briefly to bump generation and check compatibility)
-/// 2. Conversion + duration probe (no lock held — can take minutes to hours)
+/// 1. Quick check (hold lock briefly to bump generation and cancel prior work)
+/// 2. Codec probe, conversion, duration probe (no lock held — can take minutes to hours)
 /// 3. Finalize (re-acquire lock, verify generation, start `VideoServer`, commit)
 ///
 /// Emits progress events to the frontend during conversion and awaits event
@@ -325,21 +315,36 @@ pub async fn save_clip_logic(
         // Validate clip has positive duration (permit drops automatically on error)
         Clipper::validate_times(start, end)?;
 
-        // Derive the clip number from what's actually on disk, not from
-        // clip_count or DB row count. The semaphore permit serializes clip
-        // creation, so this scan is race-free.
-        let clip_number = ctrl
+        // Both existing files and history rows reserve filenames. A file may
+        // have been removed externally before the next history refresh; reusing
+        // its path would let the old history entry delete the new highlight.
+        let mut clip_number = ctrl
             .clipper
             .next_clip_number(&video_path, ctrl.settings.output_dir.as_deref())
             .map_err(|e| e.to_string())?;
-        let output = ctrl
-            .clipper
-            .output_path(
-                &video_path,
-                clip_number,
-                ctrl.settings.output_dir.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
+        let output = loop {
+            let candidate = ctrl
+                .clipper
+                .output_path(
+                    &video_path,
+                    clip_number,
+                    ctrl.settings.output_dir.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+            let candidate_str = candidate
+                .to_str()
+                .ok_or_else(|| "Output path contains non-UTF8 characters".to_string())?;
+            if !ctrl
+                .store
+                .contains_clip_path(candidate_str)
+                .map_err(|e| e.to_string())?
+            {
+                break candidate;
+            }
+            clip_number = clip_number
+                .checked_add(1)
+                .ok_or_else(|| "Clip numbering exhausted".to_string())?;
+        };
 
         let clipper = ctrl.clipper.clone();
 
@@ -1026,6 +1031,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_open_video_converts_mp4_with_unsupported_codec() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_server = create_test_video_server();
+        let video_path = temp_dir.path().join("mpeg4-part2.mp4");
+        let output = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=160x120:d=2",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&video_path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let canonical = std::fs::canonicalize(&video_path).unwrap();
+
+        let (tx, _rx) = progress_channel();
+        let response = open_video_logic(controller.clone(), video_server, video_path, tx)
+            .await
+            .unwrap();
+        assert!(response.converted);
+        assert!(response.play_path.ends_with(".converted.mp4"));
+        assert_eq!(response.source_path, canonical.to_string_lossy());
+        assert!(
+            Converter::can_play_directly(std::path::Path::new(&response.play_path))
+                .await
+                .unwrap()
+        );
+        assert!(response.duration > 1.5 && response.duration < 2.5);
+
+        let ctrl = controller.lock().await;
+        assert_eq!(ctrl.current_video, Some(canonical));
+        assert_eq!(ctrl.last_play_path, Some(PathBuf::from(response.play_path)));
+        assert!(ctrl.active_conversion_abort.is_none());
+    }
+
+    #[tokio::test]
     async fn test_start_video_server_logic_no_video_loaded() {
         let (controller, _temp_dir) = create_test_controller();
         let video_server = create_test_video_server();
@@ -1326,5 +1377,37 @@ mod tests {
         let stored = ctrl.get_clips().unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].clip_path, clip.path);
+    }
+
+    #[tokio::test]
+    async fn test_save_clip_does_not_reuse_externally_deleted_history_path() {
+        let (controller, temp_dir) = create_test_controller();
+        let video_path = temp_dir.path().join("game.mp4");
+        create_test_video(&video_path, 10, "red").await;
+        {
+            let mut ctrl = controller.lock().await;
+            ctrl.current_video = Some(std::fs::canonicalize(video_path).unwrap());
+        }
+
+        let first = save_clip_logic(controller.clone(), 2.0, 10.0)
+            .await
+            .unwrap();
+        let old_id = get_clips_logic(controller.clone()).await.unwrap()[0].id;
+        std::fs::remove_file(&first.path).unwrap();
+
+        // Save before a history refresh can prune the externally deleted file.
+        let second = save_clip_logic(controller.clone(), 7.0, 10.0)
+            .await
+            .unwrap();
+        assert_ne!(first.path, second.path);
+        assert!(std::path::Path::new(&second.path).is_file());
+
+        // Even a stale delete action from the old UI row must leave the new
+        // highlight intact.
+        delete_clip_logic(controller.clone(), old_id).await.unwrap();
+        assert!(std::path::Path::new(&second.path).is_file());
+        let clips = get_clips_logic(controller).await.unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].clip_path, second.path);
     }
 }
