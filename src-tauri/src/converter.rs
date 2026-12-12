@@ -1224,11 +1224,15 @@ mod tests {
         // is still a valid cache hit (out_m >= in_m) but older than 7 days.
         let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
         let eight_days_ago = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
-        std::fs::File::open(&input_video)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&input_video)
             .unwrap()
             .set_modified(ten_days_ago)
             .unwrap();
-        std::fs::File::open(&cached_path)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cached_path)
             .unwrap()
             .set_modified(eight_days_ago)
             .unwrap();

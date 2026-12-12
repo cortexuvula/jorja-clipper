@@ -240,8 +240,12 @@ mod tests {
         fs::write(&non_converted, "original content").unwrap();
 
         let old_time = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
-        let file = fs::File::open(&old_file).unwrap();
-        file.set_modified(old_time).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
 
         cleanup_old_files(&clips_dir, 7, None).await;
 
@@ -267,8 +271,12 @@ mod tests {
             fs::write(&path, "content").unwrap();
 
             let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
-            let file = fs::File::open(&path).unwrap();
-            file.set_modified(old_time).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
         }
 
         cleanup_old_files(&clips_dir, 7, None).await;
@@ -302,15 +310,21 @@ mod tests {
         fs::write(&file_20_days, "20 days old").unwrap();
 
         let now = SystemTime::now();
-        fs::File::open(&file_5_days)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_5_days)
             .unwrap()
             .set_modified(now - Duration::from_secs(5 * 24 * 60 * 60))
             .unwrap();
-        fs::File::open(&file_10_days)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_10_days)
             .unwrap()
             .set_modified(now - Duration::from_secs(10 * 24 * 60 * 60))
             .unwrap();
-        fs::File::open(&file_20_days)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_20_days)
             .unwrap()
             .set_modified(now - Duration::from_secs(20 * 24 * 60 * 60))
             .unwrap();
@@ -330,11 +344,8 @@ mod tests {
         let fake_dir = clips_dir.join("fake.converted.mp4");
         std::fs::create_dir(&fake_dir).unwrap();
 
-        let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
-        let file = std::fs::File::open(&fake_dir).unwrap();
-        file.set_modified(old_time).unwrap();
-
-        cleanup_old_files(&clips_dir, 7, None).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cleanup_old_files(&clips_dir, 0, None).await;
 
         assert!(fake_dir.exists());
     }
@@ -396,8 +407,12 @@ mod tests {
         std::fs::write(&file, "content").unwrap();
 
         let old_time = SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
-        let f = std::fs::File::open(&file).unwrap();
-        f.set_modified(old_time).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
 
         cleanup_old_files(&clips_dir, 730, None).await;
         assert!(file.exists());
@@ -423,11 +438,15 @@ mod tests {
         std::fs::write(&new_regular, "new regular").unwrap();
 
         let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
-        std::fs::File::open(&old_converted)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_converted)
             .unwrap()
             .set_modified(old_time)
             .unwrap();
-        std::fs::File::open(&old_regular)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_regular)
             .unwrap()
             .set_modified(old_time)
             .unwrap();
