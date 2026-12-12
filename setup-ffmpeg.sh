@@ -1,266 +1,510 @@
-#!/bin/bash
-# Setup script to download FFmpeg binaries for sidecar bundling
-# Run this before building release packages
+#!/usr/bin/env bash
+# Setup script to download static FFmpeg/FFprobe binaries for sidecar bundling.
+# Run this before building release packages.
 #
 # Usage:
-#   ./setup-ffmpeg.sh          # Download binaries for current platform
-#   ./setup-ffmpeg.sh --all    # Download binaries for ALL platforms (for CI/CD)
-#   ./setup-ffmpeg.sh --force  # Re-download even if binaries exist
-#
-# For development: Creates symlinks to system FFmpeg if available
-# For release: Downloads platform-specific binaries
+#   ./setup-ffmpeg.sh                     # Download static binaries for current platform
+#   ./setup-ffmpeg.sh --clean             # Remove existing target binaries first
+#   ./setup-ffmpeg.sh --macos-universal   # Download BOTH native arm64 & x86_64 macOS builds
+#   ./setup-ffmpeg.sh --all               # Download static binaries for all supported platforms
+#   ./setup-ffmpeg.sh --force             # Re-download even if static binaries already exist
+#   ./setup-ffmpeg.sh --dev-symlink       # Opt-in: symlink system ffmpeg/ffprobe (local dev ONLY)
+#   ./setup-ffmpeg.sh --require-checksums # Fail unless SHA-256 checksums are pinned/provided
+#   ./setup-ffmpeg.sh --help              # Show this help message
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BINARIES_DIR="$SCRIPT_DIR/src-tauri/binaries"
+TEMP_DIR=""
 
-# Create binaries directory
-mkdir -p "$BINARIES_DIR"
+trap 'if [ -n "${TEMP_DIR:-}" ]; then rm -rf "${TEMP_DIR:-}"; fi' EXIT
+
+# ---------------------------------------------------------------------------
+# Pinned release URLs & SHA-256 checksum manifest
+# ---------------------------------------------------------------------------
+# To pin an exact upstream FFmpeg release and enforce integrity verification:
+#   1. Update FFMPEG_VERSION_PIN and the versioned archive URLs below.
+#   2. Download once (or compute with `shasum -a 256 <archive>` / `sha256sum <archive>`).
+#   3. Populate the corresponding FFMPEG_SHA256_* variables below (or pass them via env).
+#   4. Pass --require-checksums in CI/release builds to fail on missing hashes.
+#
+# Note: When a FFMPEG_SHA256_* value is set, verification is always strictly enforced.
+FFMPEG_VERSION_PIN="${FFMPEG_VERSION_PIN:-latest-release}"
+
+FFMPEG_MACOS_ARM64_URL="${FFMPEG_MACOS_ARM64_URL:-https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip}"
+FFPROBE_MACOS_ARM64_URL="${FFPROBE_MACOS_ARM64_URL:-https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip}"
+FFMPEG_MACOS_X86_64_URL="${FFMPEG_MACOS_X86_64_URL:-https://evermeet.cx/ffmpeg/get/zip}"
+FFPROBE_MACOS_X86_64_URL="${FFPROBE_MACOS_X86_64_URL:-https://evermeet.cx/ffmpeg/get/ffprobe/zip}"
+FFMPEG_LINUX_X86_64_URL="${FFMPEG_LINUX_X86_64_URL:-https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz}"
+FFMPEG_LINUX_ARM64_URL="${FFMPEG_LINUX_ARM64_URL:-https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz}"
+FFMPEG_WINDOWS_X86_64_URL="${FFMPEG_WINDOWS_X86_64_URL:-https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip}"
+
+# Optional/pinned SHA-256 digests (64 lowercase hex chars). Override via env or pin here.
+FFMPEG_SHA256_MACOS_ARM64_FFMPEG="${FFMPEG_SHA256_MACOS_ARM64_FFMPEG:-}"
+FFMPEG_SHA256_MACOS_ARM64_FFPROBE="${FFMPEG_SHA256_MACOS_ARM64_FFPROBE:-}"
+FFMPEG_SHA256_MACOS_X86_64_FFMPEG="${FFMPEG_SHA256_MACOS_X86_64_FFMPEG:-}"
+FFMPEG_SHA256_MACOS_X86_64_FFPROBE="${FFMPEG_SHA256_MACOS_X86_64_FFPROBE:-}"
+FFMPEG_SHA256_LINUX_X86_64="${FFMPEG_SHA256_LINUX_X86_64:-}"
+FFMPEG_SHA256_LINUX_ARM64="${FFMPEG_SHA256_LINUX_ARM64:-}"
+FFMPEG_SHA256_WINDOWS_X86_64="${FFMPEG_SHA256_WINDOWS_X86_64:-}"
+
+usage() {
+    cat <<'EOF'
+Usage: ./setup-ffmpeg.sh [OPTIONS]
+
+Downloads static FFmpeg and FFprobe sidecar binaries into src-tauri/binaries/.
+Never symlinks system binaries unless --dev-symlink is explicitly passed.
+
+Options:
+  --clean              Remove existing ffmpeg-*/ffprobe-* binaries before downloading
+  --macos-universal    Download BOTH native aarch64-apple-darwin and x86_64-apple-darwin builds
+  --all                Download static binaries for all supported platforms
+  --force              Re-download even if static binaries already exist
+  --dev-symlink        Opt-in local dev mode: symlink system ffmpeg/ffprobe (never for releases)
+  --require-checksums  Fail if any downloaded archive has no pinned FFMPEG_SHA256_* digest
+  -h, --help           Show this help message and exit
+EOF
+}
 
 DOWNLOAD_ALL=false
+MACOS_UNIVERSAL=false
 FORCE_DOWNLOAD=false
+CLEAN_BINARIES=false
+DEV_SYMLINK=false
+REQUIRE_CHECKSUMS=false
 
-# Parse arguments
 for arg in "$@"; do
     case "$arg" in
         --all)
             DOWNLOAD_ALL=true
             ;;
+        --macos-universal)
+            MACOS_UNIVERSAL=true
+            ;;
         --force)
             FORCE_DOWNLOAD=true
+            ;;
+        --clean)
+            CLEAN_BINARIES=true
+            ;;
+        --dev-symlink)
+            DEV_SYMLINK=true
+            ;;
+        --require-checksums)
+            REQUIRE_CHECKSUMS=true
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown option: $arg" >&2
+            echo "" >&2
+            usage >&2
+            exit 1
             ;;
     esac
 done
 
-if [ "$DOWNLOAD_ALL" = true ]; then
-    echo "Setting up FFmpeg sidecar binaries for ALL platforms..."
-else
-    echo "Setting up FFmpeg sidecar binaries..."
+if [ "$DEV_SYMLINK" = true ] && { [ "$DOWNLOAD_ALL" = true ] || [ "$MACOS_UNIVERSAL" = true ]; }; then
+    echo "Error: --dev-symlink cannot be combined with --all or --macos-universal" >&2
+    exit 1
 fi
 
-# Function to download macOS binaries
-download_macos() {
-    local ARCH=$1
-    local SUFFIX
+if [ "$DOWNLOAD_ALL" = true ] && [ "$MACOS_UNIVERSAL" = true ]; then
+    echo "Error: --all already includes both macOS architectures; omit --macos-universal" >&2
+    exit 1
+fi
 
-    if [ "$ARCH" = "arm64" ]; then
-        echo "Downloading macOS ARM64 (Apple Silicon) binaries..."
-        SUFFIX="aarch64-apple-darwin"
-    else
-        echo "Downloading macOS x86_64 binaries..."
-        SUFFIX="x86_64-apple-darwin"
-    fi
+mkdir -p "$BINARIES_DIR"
 
-    # Check if binaries already exist
-    if [ -f "$BINARIES_DIR/ffmpeg-$SUFFIX" ] && [ -f "$BINARIES_DIR/ffprobe-$SUFFIX" ]; then
-        echo "✓ Binaries already exist, skipping download"
-        if [ "$FORCE_DOWNLOAD" != true ]; then
-            return 0
-        fi
-    fi
-
-    # Download release binaries
-    echo "Downloading from evermeet.cx..."
-    TEMP_DIR=$(mktemp -d)
-    trap "rm -rf $TEMP_DIR" EXIT
-
-    cd "$TEMP_DIR"
-
-    curl -L "https://evermeet.cx/ffmpeg/get/zip" -o ffmpeg.zip
-    unzip -q ffmpeg.zip
-    mv ffmpeg "$BINARIES_DIR/ffmpeg-$SUFFIX"
-    chmod +x "$BINARIES_DIR/ffmpeg-$SUFFIX"
-
-    curl -L "https://evermeet.cx/ffmpeg/get/ffprobe/zip" -o ffprobe.zip
-    unzip -q ffprobe.zip
-    mv ffprobe "$BINARIES_DIR/ffprobe-$SUFFIX"
-    chmod +x "$BINARIES_DIR/ffprobe-$SUFFIX"
-
-    cd "$SCRIPT_DIR"
-    rm -rf "$TEMP_DIR"
-    trap - EXIT
-    echo "✓ macOS binaries installed"
+clean_binaries() {
+    echo "Cleaning existing binaries in $BINARIES_DIR..."
+    find "$BINARIES_DIR" -maxdepth 1 \( -name 'ffmpeg-*' -o -name 'ffprobe-*' \) -delete
 }
 
-# Function to create universal macOS binaries
-create_universal_macos() {
-    echo "Creating universal macOS binaries..."
+download_file() {
+    local url="$1"
+    local dest="$2"
+    curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$dest"
+}
 
-    local UNIVERSAL_SUFFIX="universal-apple-darwin"
+compute_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print tolower($1)}'
+    else
+        echo "Error: neither sha256sum nor shasum is available for SHA-256 verification" >&2
+        return 1
+    fi
+}
 
-    # Check if universal binaries already exist
-    if [ -f "$BINARIES_DIR/ffmpeg-$UNIVERSAL_SUFFIX" ] && [ -f "$BINARIES_DIR/ffprobe-$UNIVERSAL_SUFFIX" ]; then
-        echo "✓ Universal binaries already exist, skipping creation"
-        if [ "$FORCE_DOWNLOAD" != true ]; then
-            return 0
+verify_sha256() {
+    local file="$1"
+    local expected="$2"
+    local label="$3"
+    local env_var="$4"
+
+    local actual
+    actual="$(compute_sha256 "$file")"
+
+    if [ -n "$expected" ]; then
+        local expected_lower
+        expected_lower="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+        if [ "$actual" != "$expected_lower" ]; then
+            echo "✗ SHA-256 mismatch for $label!" >&2
+            echo "  Expected: $expected_lower" >&2
+            echo "  Actual:   $actual" >&2
+            return 1
         fi
+        echo "✓ SHA-256 verified for $label ($actual)"
+    elif [ "$REQUIRE_CHECKSUMS" = true ]; then
+        echo "✗ Error: --require-checksums set, but $env_var is not configured for $label." >&2
+        echo "  Computed SHA-256: $actual" >&2
+        echo "  Pin $env_var in setup-ffmpeg.sh or pass it via the environment." >&2
+        return 1
+    else
+        echo "[warn] No pinned SHA-256 configured for $label ($env_var is empty)."
+        echo "       Actual SHA-256: $actual"
+    fi
+}
+
+verify_macos_arch() {
+    local binary_path="$1"
+    local expected_arch="$2"
+
+    if ! command -v file >/dev/null 2>&1; then
+        echo "[warn] 'file' command unavailable; skipping Mach-O architecture check for $binary_path"
+        return 0
     fi
 
-    # Note: evermeet.cx only provides x86_64 binaries
-    # For now, we'll use x86_64 binaries for both Intel and Apple Silicon (via Rosetta 2)
-    # Copy x86_64 binaries as "universal" (they work on both via Rosetta 2)
-    echo "Copying x86_64 binaries as universal (works on both Intel and Apple Silicon via Rosetta 2)..."
+    local file_info
+    file_info="$(file -b "$binary_path")"
+    case "$expected_arch" in
+        arm64)
+            if [[ "$file_info" != *"Mach-O"* ]] || [[ "$file_info" != *"arm64"* ]]; then
+                echo "✗ Error: Expected native macOS arm64 Mach-O binary at $binary_path, got: $file_info" >&2
+                rm -f "$binary_path"
+                return 1
+            fi
+            ;;
+        x86_64)
+            if [[ "$file_info" != *"Mach-O"* ]] || [[ "$file_info" != *"x86_64"* ]]; then
+                echo "✗ Error: Expected macOS x86_64 Mach-O binary at $binary_path, got: $file_info" >&2
+                rm -f "$binary_path"
+                return 1
+            fi
+            ;;
+        *)
+            echo "✗ Error: Unsupported expected macOS architecture: $expected_arch" >&2
+            return 1
+            ;;
+    esac
+    echo "✓ Verified Mach-O architecture ($expected_arch): $binary_path"
+}
 
-    if [ ! -f "$BINARIES_DIR/ffmpeg-x86_64-apple-darwin" ] || [ ! -f "$BINARIES_DIR/ffprobe-x86_64-apple-darwin" ]; then
-        echo "✗ Error: x86_64 macOS binaries must be downloaded first"
+find_extracted_binary() {
+    local search_dir="$1"
+    local binary_name="$2"
+    local found
+    found="$(find "$search_dir" -type f -name "$binary_name" | head -n 1)"
+    if [ -z "$found" ] || [ ! -f "$found" ]; then
+        echo "✗ Error: Could not locate extracted binary '$binary_name' in $search_dir" >&2
+        return 1
+    fi
+    printf '%s\n' "$found"
+}
+
+is_static_pair_present() {
+    local ffmpeg_bin="$1"
+    local ffprobe_bin="$2"
+    [ -f "$ffmpeg_bin" ] && [ ! -L "$ffmpeg_bin" ] && [ -f "$ffprobe_bin" ] && [ ! -L "$ffprobe_bin" ]
+}
+
+download_macos() {
+    local arch="$1"
+    local suffix expected_arch ffmpeg_url ffprobe_url ffmpeg_sha ffprobe_sha ffmpeg_env ffprobe_env source_label
+
+    case "$arch" in
+        arm64|aarch64)
+            suffix="aarch64-apple-darwin"
+            expected_arch="arm64"
+            ffmpeg_url="$FFMPEG_MACOS_ARM64_URL"
+            ffprobe_url="$FFPROBE_MACOS_ARM64_URL"
+            ffmpeg_sha="$FFMPEG_SHA256_MACOS_ARM64_FFMPEG"
+            ffprobe_sha="$FFMPEG_SHA256_MACOS_ARM64_FFPROBE"
+            ffmpeg_env="FFMPEG_SHA256_MACOS_ARM64_FFMPEG"
+            ffprobe_env="FFMPEG_SHA256_MACOS_ARM64_FFPROBE"
+            source_label="ffmpeg.martin-riedl.de (native arm64)"
+            ;;
+        x86_64|amd64)
+            suffix="x86_64-apple-darwin"
+            expected_arch="x86_64"
+            ffmpeg_url="$FFMPEG_MACOS_X86_64_URL"
+            ffprobe_url="$FFPROBE_MACOS_X86_64_URL"
+            ffmpeg_sha="$FFMPEG_SHA256_MACOS_X86_64_FFMPEG"
+            ffprobe_sha="$FFMPEG_SHA256_MACOS_X86_64_FFPROBE"
+            ffmpeg_env="FFMPEG_SHA256_MACOS_X86_64_FFMPEG"
+            ffprobe_env="FFMPEG_SHA256_MACOS_X86_64_FFPROBE"
+            source_label="evermeet.cx (x86_64)"
+            ;;
+        *)
+            echo "✗ Error: Unsupported macOS architecture: $arch" >&2
+            return 1
+            ;;
+    esac
+
+    local dest_ffmpeg="$BINARIES_DIR/ffmpeg-$suffix"
+    local dest_ffprobe="$BINARIES_DIR/ffprobe-$suffix"
+
+    if is_static_pair_present "$dest_ffmpeg" "$dest_ffprobe"; then
+        if [ "$FORCE_DOWNLOAD" = true ]; then
+            echo "Re-downloading macOS $expected_arch binaries (--force)..."
+        else
+            echo "✓ Static macOS $expected_arch binaries already exist, skipping download"
+            return 0
+        fi
+    else
+        echo "Downloading macOS $expected_arch binaries from $source_label (pin: $FFMPEG_VERSION_PIN)..."
+    fi
+
+    TEMP_DIR="$(mktemp -d)"
+    mkdir -p "$TEMP_DIR/ffmpeg-extract" "$TEMP_DIR/ffprobe-extract"
+
+    download_file "$ffmpeg_url" "$TEMP_DIR/ffmpeg.zip"
+    verify_sha256 "$TEMP_DIR/ffmpeg.zip" "$ffmpeg_sha" "macOS $expected_arch ffmpeg" "$ffmpeg_env"
+    unzip -q "$TEMP_DIR/ffmpeg.zip" -d "$TEMP_DIR/ffmpeg-extract"
+    local extracted_ffmpeg
+    extracted_ffmpeg="$(find_extracted_binary "$TEMP_DIR/ffmpeg-extract" "ffmpeg")"
+    rm -f "$dest_ffmpeg"
+    mv "$extracted_ffmpeg" "$dest_ffmpeg"
+    chmod +x "$dest_ffmpeg"
+    verify_macos_arch "$dest_ffmpeg" "$expected_arch"
+
+    download_file "$ffprobe_url" "$TEMP_DIR/ffprobe.zip"
+    verify_sha256 "$TEMP_DIR/ffprobe.zip" "$ffprobe_sha" "macOS $expected_arch ffprobe" "$ffprobe_env"
+    unzip -q "$TEMP_DIR/ffprobe.zip" -d "$TEMP_DIR/ffprobe-extract"
+    local extracted_ffprobe
+    extracted_ffprobe="$(find_extracted_binary "$TEMP_DIR/ffprobe-extract" "ffprobe")"
+    rm -f "$dest_ffprobe"
+    mv "$extracted_ffprobe" "$dest_ffprobe"
+    chmod +x "$dest_ffprobe"
+    verify_macos_arch "$dest_ffprobe" "$expected_arch"
+
+    rm -rf "$TEMP_DIR"
+    TEMP_DIR=""
+    echo "✓ macOS $expected_arch binaries installed"
+}
+
+download_linux() {
+    local arch="$1"
+    local suffix url sha env_var arch_label
+
+    case "$arch" in
+        x86_64|amd64)
+            suffix="x86_64-unknown-linux-gnu"
+            url="$FFMPEG_LINUX_X86_64_URL"
+            sha="$FFMPEG_SHA256_LINUX_X86_64"
+            env_var="FFMPEG_SHA256_LINUX_X86_64"
+            arch_label="x86_64"
+            ;;
+        aarch64|arm64)
+            suffix="aarch64-unknown-linux-gnu"
+            url="$FFMPEG_LINUX_ARM64_URL"
+            sha="$FFMPEG_SHA256_LINUX_ARM64"
+            env_var="FFMPEG_SHA256_LINUX_ARM64"
+            arch_label="aarch64"
+            ;;
+        *)
+            echo "✗ Error: Unsupported Linux architecture: $arch" >&2
+            return 1
+            ;;
+    esac
+
+    local dest_ffmpeg="$BINARIES_DIR/ffmpeg-$suffix"
+    local dest_ffprobe="$BINARIES_DIR/ffprobe-$suffix"
+
+    if is_static_pair_present "$dest_ffmpeg" "$dest_ffprobe"; then
+        if [ "$FORCE_DOWNLOAD" = true ]; then
+            echo "Re-downloading Linux $arch_label binaries (--force)..."
+        else
+            echo "✓ Static Linux $arch_label binaries already exist, skipping download"
+            return 0
+        fi
+    else
+        echo "Downloading Linux $arch_label static binaries from johnvansickle.com (pin: $FFMPEG_VERSION_PIN)..."
+    fi
+
+    TEMP_DIR="$(mktemp -d)"
+    mkdir -p "$TEMP_DIR/extract"
+
+    download_file "$url" "$TEMP_DIR/ffmpeg.tar.xz"
+    verify_sha256 "$TEMP_DIR/ffmpeg.tar.xz" "$sha" "Linux $arch_label ffmpeg archive" "$env_var"
+    tar xf "$TEMP_DIR/ffmpeg.tar.xz" -C "$TEMP_DIR/extract"
+
+    local extracted_ffmpeg extracted_ffprobe
+    extracted_ffmpeg="$(find_extracted_binary "$TEMP_DIR/extract" "ffmpeg")"
+    extracted_ffprobe="$(find_extracted_binary "$TEMP_DIR/extract" "ffprobe")"
+
+    rm -f "$dest_ffmpeg" "$dest_ffprobe"
+    mv "$extracted_ffmpeg" "$dest_ffmpeg"
+    mv "$extracted_ffprobe" "$dest_ffprobe"
+    chmod +x "$dest_ffmpeg" "$dest_ffprobe"
+
+    rm -rf "$TEMP_DIR"
+    TEMP_DIR=""
+    echo "✓ Linux $arch_label binaries installed"
+}
+
+download_windows() {
+    local suffix="x86_64-pc-windows-msvc"
+    local dest_ffmpeg="$BINARIES_DIR/ffmpeg-$suffix.exe"
+    local dest_ffprobe="$BINARIES_DIR/ffprobe-$suffix.exe"
+
+    if is_static_pair_present "$dest_ffmpeg" "$dest_ffprobe"; then
+        if [ "$FORCE_DOWNLOAD" = true ]; then
+            echo "Re-downloading Windows x86_64 binaries (--force)..."
+        else
+            echo "✓ Static Windows x86_64 binaries already exist, skipping download"
+            return 0
+        fi
+    else
+        echo "Downloading Windows x86_64 binaries from gyan.dev (pin: $FFMPEG_VERSION_PIN)..."
+    fi
+
+    TEMP_DIR="$(mktemp -d)"
+    mkdir -p "$TEMP_DIR/extract"
+
+    download_file "$FFMPEG_WINDOWS_X86_64_URL" "$TEMP_DIR/ffmpeg.zip"
+    verify_sha256 "$TEMP_DIR/ffmpeg.zip" "$FFMPEG_SHA256_WINDOWS_X86_64" "Windows x86_64 ffmpeg archive" "FFMPEG_SHA256_WINDOWS_X86_64"
+    unzip -q "$TEMP_DIR/ffmpeg.zip" -d "$TEMP_DIR/extract"
+
+    local extracted_ffmpeg extracted_ffprobe
+    extracted_ffmpeg="$(find_extracted_binary "$TEMP_DIR/extract" "ffmpeg.exe")"
+    extracted_ffprobe="$(find_extracted_binary "$TEMP_DIR/extract" "ffprobe.exe")"
+
+    rm -f "$dest_ffmpeg" "$dest_ffprobe"
+    mv "$extracted_ffmpeg" "$dest_ffmpeg"
+    mv "$extracted_ffprobe" "$dest_ffprobe"
+
+    rm -rf "$TEMP_DIR"
+    TEMP_DIR=""
+    echo "✓ Windows x86_64 binaries installed"
+}
+
+setup_dev_symlink() {
+    local os arch suffix
+    os="$(uname -s)"
+    arch="$(uname -m)"
+
+    if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+        echo "✗ Error: --dev-symlink requires both 'ffmpeg' and 'ffprobe' on PATH" >&2
         return 1
     fi
 
-    # Copy x86_64 binaries as universal
-    cp "$BINARIES_DIR/ffmpeg-x86_64-apple-darwin" "$BINARIES_DIR/ffmpeg-$UNIVERSAL_SUFFIX"
-    chmod +x "$BINARIES_DIR/ffmpeg-$UNIVERSAL_SUFFIX"
-
-    cp "$BINARIES_DIR/ffprobe-x86_64-apple-darwin" "$BINARIES_DIR/ffprobe-$UNIVERSAL_SUFFIX"
-    chmod +x "$BINARIES_DIR/ffprobe-$UNIVERSAL_SUFFIX"
-
-    echo "✓ Universal macOS binaries created (x86_64, works on Apple Silicon via Rosetta 2)"
-}
-
-# Function to download Linux binaries
-download_linux() {
-    local SUFFIX="x86_64-unknown-linux-gnu"
-
-    echo "Downloading Linux x86_64 binaries..."
-
-    # Check if binaries already exist
-    if [ -f "$BINARIES_DIR/ffmpeg-$SUFFIX" ] && [ -f "$BINARIES_DIR/ffprobe-$SUFFIX" ]; then
-        echo "✓ Binaries already exist, skipping download"
-        if [ "$FORCE_DOWNLOAD" != true ]; then
-            return 0
-        fi
-    fi
-
-    # Download release binaries
-    echo "Downloading from johnvansickle.com..."
-    TEMP_DIR=$(mktemp -d)
-    trap "rm -rf $TEMP_DIR" EXIT
-
-    cd "$TEMP_DIR"
-
-    curl -L "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o ffmpeg.tar.xz
-    tar xf ffmpeg.tar.xz
-    FFMPEG_DIR=$(tar tf ffmpeg.tar.xz | head -1 | cut -f1 -d"/")
-    mv "$FFMPEG_DIR/ffmpeg" "$BINARIES_DIR/ffmpeg-$SUFFIX"
-    mv "$FFMPEG_DIR/ffprobe" "$BINARIES_DIR/ffprobe-$SUFFIX"
-    chmod +x "$BINARIES_DIR/ffmpeg-$SUFFIX"
-    chmod +x "$BINARIES_DIR/ffprobe-$SUFFIX"
-
-    cd "$SCRIPT_DIR"
-    rm -rf "$TEMP_DIR"
-    trap - EXIT
-    echo "✓ Linux binaries installed"
-}
-
-# Function to download Windows binaries
-download_windows() {
-    local SUFFIX="x86_64-pc-windows-msvc"
-
-    echo "Downloading Windows x86_64 binaries..."
-
-    # Check if binaries already exist
-    if [ -f "$BINARIES_DIR/ffmpeg-$SUFFIX.exe" ] && [ -f "$BINARIES_DIR/ffprobe-$SUFFIX.exe" ]; then
-        echo "✓ Binaries already exist, skipping download"
-        if [ "$FORCE_DOWNLOAD" != true ]; then
-            return 0
-        fi
-    fi
-
-    # Download release binaries
-    echo "Downloading from gyan.dev..."
-    TEMP_DIR=$(mktemp -d)
-    trap "rm -rf $TEMP_DIR" EXIT
-
-    cd "$TEMP_DIR"
-
-    curl -L "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -o ffmpeg.zip
-    unzip -q ffmpeg.zip
-    # Find the directory containing ffmpeg.exe
-    FFMPEG_DIR=$(unzip -l ffmpeg.zip | grep "ffmpeg.exe" | head -1 | awk '{print $4}' | sed 's|/bin/ffmpeg.exe||')
-    mv "$FFMPEG_DIR/bin/ffmpeg.exe" "$BINARIES_DIR/ffmpeg-$SUFFIX.exe"
-    mv "$FFMPEG_DIR/bin/ffprobe.exe" "$BINARIES_DIR/ffprobe-$SUFFIX.exe"
-
-    cd "$SCRIPT_DIR"
-    rm -rf "$TEMP_DIR"
-    trap - EXIT
-    echo "✓ Windows binaries installed"
-}
-
-# Function to setup current platform (for development)
-setup_current_platform() {
-    local OS="$(uname -s)"
-    local ARCH="$(uname -m)"
-
-    case "$OS" in
+    case "$os" in
         Darwin)
-            # Try to use system FFmpeg for development first
-            if command -v ffmpeg &> /dev/null && command -v ffprobe &> /dev/null; then
-                if [ "$ARCH" = "arm64" ]; then
-                    SUFFIX="aarch64-apple-darwin"
-                else
-                    SUFFIX="x86_64-apple-darwin"
-                fi
-
-                if [ ! -f "$BINARIES_DIR/ffmpeg-$SUFFIX" ] || [ "$FORCE_DOWNLOAD" = true ]; then
-                    echo "Found system FFmpeg, creating symlinks for development..."
-                    ln -sf "$(command -v ffmpeg)" "$BINARIES_DIR/ffmpeg-$SUFFIX"
-                    ln -sf "$(command -v ffprobe)" "$BINARIES_DIR/ffprobe-$SUFFIX"
-                    echo "✓ Symlinks created for development"
-                    return 0
-                fi
-            fi
-
-            # Download release binaries if no symlinks
-            download_macos "$ARCH"
+            case "$arch" in
+                arm64|aarch64) suffix="aarch64-apple-darwin" ;;
+                x86_64|amd64)  suffix="x86_64-apple-darwin" ;;
+                *)
+                    echo "✗ Error: Unsupported macOS architecture: $arch" >&2
+                    return 1
+                    ;;
+            esac
             ;;
-
         Linux)
-            # Try to use system FFmpeg for development first
-            if command -v ffmpeg &> /dev/null && command -v ffprobe &> /dev/null; then
-                SUFFIX="x86_64-unknown-linux-gnu"
-                if [ ! -f "$BINARIES_DIR/ffmpeg-$SUFFIX" ] || [ "$FORCE_DOWNLOAD" = true ]; then
-                    echo "Found system FFmpeg, creating symlinks for development..."
-                    ln -sf "$(command -v ffmpeg)" "$BINARIES_DIR/ffmpeg-$SUFFIX"
-                    ln -sf "$(command -v ffprobe)" "$BINARIES_DIR/ffprobe-$SUFFIX"
-                    echo "✓ Symlinks created for development"
-                    return 0
-                fi
-            fi
-
-            # Download release binaries if no symlinks
-            download_linux
+            case "$arch" in
+                x86_64|amd64)  suffix="x86_64-unknown-linux-gnu" ;;
+                aarch64|arm64) suffix="aarch64-unknown-linux-gnu" ;;
+                *)
+                    echo "✗ Error: Unsupported Linux architecture: $arch" >&2
+                    return 1
+                    ;;
+            esac
             ;;
+        *)
+            echo "✗ Error: --dev-symlink is only supported on macOS and Linux (detected: $os)" >&2
+            return 1
+            ;;
+    esac
 
+    local dest_ffmpeg="$BINARIES_DIR/ffmpeg-$suffix"
+    local dest_ffprobe="$BINARIES_DIR/ffprobe-$suffix"
+
+    if [ -e "$dest_ffmpeg" ] && [ -e "$dest_ffprobe" ] && [ "$FORCE_DOWNLOAD" != true ]; then
+        echo "✓ Both ffmpeg-$suffix and ffprobe-$suffix already exist, skipping symlink creation"
+        return 0
+    fi
+
+    local sys_ffmpeg sys_ffprobe
+    sys_ffmpeg="$(command -v ffmpeg)"
+    sys_ffprobe="$(command -v ffprobe)"
+
+    echo "[warn] Creating development symlinks to host binaries (DO NOT ship in release bundles):"
+    echo "       $dest_ffmpeg -> $sys_ffmpeg"
+    echo "       $dest_ffprobe -> $sys_ffprobe"
+    ln -sf "$sys_ffmpeg" "$dest_ffmpeg"
+    ln -sf "$sys_ffprobe" "$dest_ffprobe"
+    echo "✓ Development symlinks created"
+}
+
+setup_current_platform() {
+    local os arch
+    os="$(uname -s)"
+    arch="$(uname -m)"
+
+    case "$os" in
+        Darwin)
+            download_macos "$arch"
+            ;;
+        Linux)
+            download_linux "$arch"
+            ;;
         MINGW*|MSYS*|CYGWIN*)
             download_windows
             ;;
-
         *)
-            echo "Unsupported platform: $OS"
+            echo "✗ Error: Unsupported platform: $os" >&2
             exit 1
             ;;
     esac
 }
 
-# Main logic
-if [ "$DOWNLOAD_ALL" = true ]; then
-    # Download for all platforms
+if [ "$CLEAN_BINARIES" = true ]; then
+    clean_binaries
+fi
+
+if [ "$DEV_SYMLINK" = true ]; then
+    echo "Setting up development symlinks for FFmpeg sidecar binaries..."
+    setup_dev_symlink
+elif [ "$DOWNLOAD_ALL" = true ]; then
+    echo "Setting up static FFmpeg sidecar binaries for ALL platforms..."
     download_macos "arm64"
     download_macos "x86_64"
-    create_universal_macos
-    download_linux
+    download_linux "x86_64"
+    download_linux "aarch64"
     download_windows
+elif [ "$MACOS_UNIVERSAL" = true ]; then
+    echo "Setting up static FFmpeg sidecar binaries for macOS Universal (arm64 + x86_64)..."
+    download_macos "arm64"
+    download_macos "x86_64"
 else
-    # Download for current platform only
+    echo "Setting up static FFmpeg sidecar binaries for current platform..."
     setup_current_platform
 fi
 
 echo ""
-echo "✓ FFmpeg sidecar binaries installed:"
+echo "✓ FFmpeg sidecar binaries ready in $BINARIES_DIR:"
 ls -lh "$BINARIES_DIR"
 echo ""
-if [ "$DOWNLOAD_ALL" = true ]; then
-    echo "Ready for cross-platform CI/CD builds!"
+if [ "$DEV_SYMLINK" = true ]; then
+    echo "Ready for local development. Run './setup-ffmpeg.sh --clean --force' before building releases."
+elif [ "$DOWNLOAD_ALL" = true ]; then
+    echo "Ready for cross-platform builds (use --clean per target before packaging to avoid bundling other OS binaries)."
 else
     echo "You can now build release packages with: npm run tauri build"
 fi

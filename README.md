@@ -16,7 +16,7 @@ Cross-platform desktop app for instant sports highlight extraction.
 
 - **Backend**: Rust (Tauri 2.0)
 - **Frontend**: Svelte 5 + TypeScript
-- **Video**: HTML5 `<video>` element (asset protocol)
+- **Video**: HTML5 `<video>` element streamed via local HTTP `VideoServer` (`127.0.0.1`)
 - **Conversion**: FFmpeg (stream copy with transcode fallback)
 - **Clipping**: FFmpeg (subprocess)
 - **Storage**: SQLite
@@ -25,11 +25,11 @@ Cross-platform desktop app for instant sports highlight extraction.
 
 ### For Users
 
-Download the installer for your platform from the [releases page](https://github.com/yourusername/jorja-clipper/releases):
+Download the installer for your platform from the [releases page](https://github.com/cortexuvula/jorja-clipper/releases):
 
-- **macOS**: `.dmg` installer
+- **macOS**: `.dmg` installer (Universal: Apple Silicon & Intel)
 - **Windows**: `.msi` or `.exe` installer
-- **Linux**: `.deb`, `.rpm`, or `.AppImage`
+- **Linux**: `.deb` or `.rpm` package
 
 FFmpeg is bundled with the app - no additional dependencies required.
 
@@ -37,15 +37,15 @@ FFmpeg is bundled with the app - no additional dependencies required.
 
 #### Prerequisites
 
-- Rust (1.70+)
-- Node.js (18+)
-- FFmpeg (for development mode)
+- Rust (1.74+; current stable recommended)
+- Node.js (20+)
+- FFmpeg (for development mode and running Rust tests)
 
 **Install FFmpeg (development only):**
 
 - **macOS:** `brew install ffmpeg`
 - **Windows:** Download from https://ffmpeg.org/download.html or `choco install ffmpeg`
-- **Linux:** 
+- **Linux:**
   - Ubuntu/Debian: `sudo apt install ffmpeg`
   - Fedora: `sudo dnf install ffmpeg`
   - Arch: `sudo pacman -S ffmpeg`
@@ -73,8 +73,11 @@ npm run tauri dev
 #### Build Release
 
 ```bash
-# Download FFmpeg binaries for sidecar bundling
-./setup-ffmpeg.sh
+# Download static FFmpeg sidecar binaries for your platform
+./setup-ffmpeg.sh --clean
+
+# For macOS Universal builds (Apple Silicon + Intel), download both architectures:
+./setup-ffmpeg.sh --clean --macos-universal
 
 # Build release packages
 npm run tauri build
@@ -91,27 +94,27 @@ npm run tauri build
 
 The app follows a three-layer architecture:
 
-1. **Rust Backend**: Business logic, FFmpeg integration, video format conversion
+1. **Rust Backend**: Business logic, FFmpeg integration, video format conversion, local HTTP video streaming
 2. **Tauri IPC**: Type-safe command interface
 3. **Svelte Frontend**: UI rendering, HTML5 video playback, user input
 
-Video playback uses the HTML5 `<video>` element with Tauri's asset protocol (`convertFileSrc()`). Web-compatible formats (MP4, WebM, Ogg) play directly. Non-web formats (MKV, AVI, TS, MOV) are automatically converted to MP4 using FFmpeg, with real-time progress tracking. Converted files are cached for faster re-opening.
+Video playback uses the HTML5 `<video>` element backed by a local HTTP server (`VideoServer` on `127.0.0.1`) across all platforms for reliable range-request seeking. Web-compatible formats (MP4, M4V, WebM, Ogg, OGV) stream directly. Non-web formats (MKV, AVI, TS, MOV) are automatically converted to MP4 using FFmpeg, with real-time progress tracking. Converted files are cached for faster re-opening and pruned automatically after 7 days.
 
 ## FFmpeg Sidecar
 
 FFmpeg and ffprobe are bundled as sidecar executables in release builds, so users don't need to install FFmpeg separately.
 
 **How it works:**
-- Run `./setup-ffmpeg.sh` to download platform-specific FFmpeg binaries
-- Binaries are placed in `src-tauri/binaries/` with platform-specific names
-- Tauri bundles them during `tauri build`
+- Run `./setup-ffmpeg.sh --clean` to download static platform-specific FFmpeg binaries (or `--clean --macos-universal` for macOS Universal bundles)
+- Binaries are placed in `src-tauri/binaries/` with target-triple suffixes and bundled via `tauri.conf.json` (`"resources": ["binaries/*"]`)
 - At runtime, the app uses bundled binaries if available, falling back to system PATH
-- On macOS, also checks homebrew paths for development convenience
+- On macOS, also checks Homebrew paths (`/opt/homebrew/bin`, `/usr/local/bin`) for development convenience
+- See [docs/FFMPEG_SIDECAR.md](docs/FFMPEG_SIDECAR.md) for checksum pinning and troubleshooting details
 
 **Supported platforms:**
-- macOS (x86_64 and ARM64)
-- Windows (x86_64)
-- Linux (x86_64)
+- macOS (`aarch64` Apple Silicon and `x86_64` Intel)
+- Windows (`x86_64`)
+- Linux (`x86_64` and `aarch64`)
 
 ## Supported Video Formats
 

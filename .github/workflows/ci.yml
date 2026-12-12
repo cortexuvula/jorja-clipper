@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Note: Third-party actions use major version tags; pin to full commit SHAs if
+# stricter supply-chain locking is desired for your repository policy.
 jobs:
   check-frontend:
     name: Check Frontend
@@ -22,14 +31,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Sync SvelteKit types
-        run: npx svelte-kit sync
-
-      - name: Type check
-        run: npm run check
+      - name: Sync SvelteKit types and type check
+        run: npx svelte-kit sync && npm run check
 
   build-linux:
-    name: Build Linux
+    name: Build & Test Linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +66,14 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Download FFmpeg sidecar binaries
-        run: ./setup-ffmpeg.sh
+        run: ./setup-ffmpeg.sh --clean
+
+      - name: Expose FFmpeg on PATH for tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg-bin"
+          ln -sf "$PWD/src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/ffmpeg-bin/ffmpeg"
+          ln -sf "$PWD/src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/ffmpeg-bin/ffprobe"
+          echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
 
       - name: Build frontend
         run: npm run build
@@ -69,13 +82,16 @@ jobs:
         run: cd src-tauri && cargo fmt -- --check
 
       - name: Run Clippy
-        run: cd src-tauri && cargo clippy -- -D warnings
+        run: cd src-tauri && cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cd src-tauri && cargo test
 
       - name: Build
         run: cd src-tauri && cargo build --release
 
   build-macos:
-    name: Build macOS
+    name: Build & Test macOS
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,6 +104,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install frontend dependencies
         run: npm ci
@@ -98,16 +116,30 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Download FFmpeg sidecar binaries
-        run: ./setup-ffmpeg.sh
+        run: ./setup-ffmpeg.sh --clean
+
+      - name: Expose FFmpeg on PATH for tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg-bin"
+          ARCH_TRIPLE="$([ "$(uname -m)" = "arm64" ] && echo "aarch64-apple-darwin" || echo "x86_64-apple-darwin")"
+          ln -sf "$PWD/src-tauri/binaries/ffmpeg-$ARCH_TRIPLE" "$RUNNER_TEMP/ffmpeg-bin/ffmpeg"
+          ln -sf "$PWD/src-tauri/binaries/ffprobe-$ARCH_TRIPLE" "$RUNNER_TEMP/ffmpeg-bin/ffprobe"
+          echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
 
       - name: Build frontend
         run: npm run build
+
+      - name: Run Clippy
+        run: cd src-tauri && cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cd src-tauri && cargo test
 
       - name: Build
         run: cd src-tauri && cargo build --release
 
   build-windows:
-    name: Build Windows
+    name: Build & Test Windows
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -120,6 +152,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install frontend dependencies
         run: npm ci
@@ -131,10 +165,24 @@ jobs:
 
       - name: Download FFmpeg sidecar binaries
         shell: bash
-        run: ./setup-ffmpeg.sh
+        run: ./setup-ffmpeg.sh --clean
+
+      - name: Expose FFmpeg on PATH for tests
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg-bin"
+          cp "$PWD/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe" "$RUNNER_TEMP/ffmpeg-bin/ffmpeg.exe"
+          cp "$PWD/src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe" "$RUNNER_TEMP/ffmpeg-bin/ffprobe.exe"
+          cygpath -w "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
 
       - name: Build frontend
         run: npm run build
+
+      - name: Run Clippy
+        run: cd src-tauri && cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cd src-tauri && cargo test
 
       - name: Build
         run: cd src-tauri && cargo build --release
