@@ -7,10 +7,26 @@
   import SettingsDialog from '$lib/components/SettingsDialog.svelte';
   import type { Settings, Clip } from '$lib/types';
 
+  const WEB_COMPATIBLE_EXTENSIONS = new Set(['mp4', 'webm', 'ogg', 'ogv', 'm4v']);
+
+  function isWebCompatibleFormat(filePath: string): boolean {
+    const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
+    return WEB_COMPATIBLE_EXTENSIONS.has(ext);
+  }
+
   let videoPath = $state('');
+  let streamUrl = $state('');
+  let loadId = $state(0);
+  let probedDuration = $state(0);
   let duration = $state(0);
   let position = $state(0);
   let clips: Clip[] = $state([]);
+
+  // In-flight operation guards
+  let isOpening = $state(false);
+  let isClipping = $state(false);
+  let deletingIds = $state<Set<number>>(new Set());
+  let clipsRequestId = 0;
 
   // Toast notification state
   let toastMessage = $state('');
@@ -25,98 +41,117 @@
   }
 
   let settingsOpen = $state(false);
+  let settingsSaveError = $state<string | null>(null);
   let savedSettings: Settings = $state({
     buffer_before: 5.0,
     buffer_after: 5.0,
     clip_key: 'c',
+    output_dir: null,
     theme: 'dark'
   });
   let settings: Settings = $state({
     buffer_before: 5.0,
     buffer_after: 5.0,
     clip_key: 'c',
+    output_dir: null,
     theme: 'dark'
   });
 
-  function cloneSettings<T>(obj: T): T {
-    try {
-      if (typeof structuredClone === 'function') {
-        return structuredClone(obj);
-      }
-    } catch {
-      // structuredClone may throw on some WebView2 versions
-    }
-    return JSON.parse(JSON.stringify(obj));
-  }
-
   function openSettings() {
-    try {
-      savedSettings = cloneSettings(settings);
-    } catch (e) {
-      console.error('Failed to clone settings:', e);
-    }
+    if (isOpening || isClipping) return;
+    savedSettings = $state.snapshot(settings);
+    settingsSaveError = null;
     settingsOpen = true;
   }
 
   async function saveSettings(newSettings: Settings) {
+    settingsSaveError = null;
     try {
-      await api.saveSettings(newSettings);
-      settings = newSettings;
+      const normalized: Settings = {
+        ...$state.snapshot(newSettings),
+        output_dir: newSettings.output_dir?.trim() ? newSettings.output_dir.trim() : null,
+      };
+      await api.saveSettings(normalized);
+      settings = normalized;
+      savedSettings = $state.snapshot(normalized);
       showToast('Settings saved', 'success');
     } catch (e) {
-      showToast('Failed to save settings: ' + e, 'error');
-      throw e; // Re-throw so SettingsDialog can handle it
+      const message = e instanceof Error ? e.message : String(e);
+      settingsSaveError = message;
+      showToast('Failed to save settings: ' + message, 'error');
+      throw e; // Re-throw so SettingsDialog keeps the dialog open
     }
   }
 
   async function refreshClips() {
+    const requestId = ++clipsRequestId;
     try {
-      clips = await api.getClips();
+      const loaded = await api.getClips();
+      if (requestId === clipsRequestId) {
+        clips = loaded;
+      }
     } catch (e) {
-      console.error('Failed to load clips:', e);
+      if (requestId === clipsRequestId) {
+        console.error('Failed to load clips:', e);
+      }
     }
   }
 
   async function openVideo() {
-    const selected = await open({
-      multiple: false,
-      filters: [{
-        name: 'Video',
-        extensions: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'ts']
-      }]
-    });
+    if (isOpening || isClipping) return;
+    isOpening = true;
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{
+          name: 'Video',
+          extensions: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'ts', 'ogg', 'ogv', 'm4v']
+        }]
+      });
 
-    if (selected) {
-      try {
-        // Check file size for large files
-        const fileStat = await stat(selected);
-        const fileSizeGB = fileStat.size / (1024 * 1024 * 1024);
+      if (typeof selected === 'string') {
+        // Warn for large non-web files that require FFmpeg conversion
+        if (!isWebCompatibleFormat(selected)) {
+          const fileStat = await stat(selected);
+          const fileSizeGB = fileStat.size / (1024 * 1024 * 1024);
 
-        if (fileSizeGB > 10) {
-          const proceed = await confirm(
-            `This file is ${fileSizeGB.toFixed(1)}GB. Conversion may take a long time and require significant disk space. Continue?`,
-            { title: 'Large File Warning', kind: 'warning' }
-          );
-          if (!proceed) return;
+          if (fileSizeGB > 10) {
+            const proceed = await confirm(
+              `This file is ${fileSizeGB.toFixed(1)}GB. Conversion may take a long time and require significant disk space. Continue?`,
+              { title: 'Large File Warning', kind: 'warning' }
+            );
+            if (!proceed) return;
+          }
         }
 
         const response = await api.openVideo(selected);
-        videoPath = response.play_path;
+        position = 0;
+        probedDuration = response.duration;
         duration = response.duration;
+        videoPath = response.play_path;
+        streamUrl = response.stream_url;
+        loadId += 1;
+        clipsRequestId += 1;
+        clips = [];
         await refreshClips();
-      } catch (e) {
-        showToast('Failed to open video: ' + e, 'error');
       }
+    } catch (e) {
+      showToast('Failed to open video: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    } finally {
+      isOpening = false;
     }
   }
 
   function onPositionChange(newPosition: number, newDuration: number) {
     position = newPosition;
-    duration = newDuration;
+    if (Number.isFinite(newDuration) && newDuration > 0) {
+      duration = newDuration;
+    }
   }
 
   async function saveClip() {
-    if (!videoPath) return;
+    if (!videoPath || isOpening || isClipping) return;
+    isClipping = true;
     try {
       const result = await api.saveClip(position, duration);
       if (result.success) {
@@ -127,18 +162,26 @@
         showToast('Clip failed: ' + (result.error ?? 'unknown error'), 'error');
       }
     } catch (e) {
-      showToast('Clip error: ' + e, 'error');
+      showToast('Clip error: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    } finally {
+      isClipping = false;
     }
   }
 
   async function deleteClip(clip: Clip) {
+    if (deletingIds.has(clip.id)) return;
+    deletingIds = new Set([...deletingIds, clip.id]);
     try {
-      await api.deleteClip(clip.id, clip.clip_path);
+      await api.deleteClip(clip.id);
       const filename = clip.clip_path.split(/[\\/]/).pop() ?? clip.clip_path;
       showToast('Deleted: ' + filename, 'success');
       await refreshClips();
     } catch (e) {
-      showToast('Delete failed: ' + e, 'error');
+      showToast('Delete failed: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    } finally {
+      const next = new Set(deletingIds);
+      next.delete(clip.id);
+      deletingIds = next;
     }
   }
 
@@ -149,7 +192,11 @@
     // Load saved settings from backend
     api.getSettings()
       .then(loadedSettings => {
-        settings = loadedSettings;
+        settings = {
+          ...loadedSettings,
+          output_dir: loadedSettings.output_dir ?? null,
+        };
+        savedSettings = $state.snapshot(settings);
       })
       .catch((e) => {
         console.error('Failed to load settings:', e);
@@ -157,16 +204,30 @@
 
     // Register global shortcuts
     const handleKeydown = async (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (settingsOpen || isOpening || isClipping) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.repeat) return;
+
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target.isContentEditable ||
+          target.closest('[contenteditable="true"], [contenteditable=""]'))
+      ) {
         return; // Don't intercept when typing
       }
 
-      // Don't trigger shortcuts when settings dialog is open
-      if (settingsOpen) return;
-
       if (e.key === 'o' || e.key === 'O') {
+        e.preventDefault();
         await openVideo();
-      } else if (e.key.toLowerCase() === settings.clip_key.toLowerCase()) {
+      } else if (
+        settings.clip_key &&
+        e.key.toLowerCase() === settings.clip_key.toLowerCase()
+      ) {
+        e.preventDefault();
         await saveClip();
       }
     };
@@ -174,9 +235,9 @@
     window.addEventListener('keydown', handleKeydown);
 
     // Refresh clips list every 3 seconds to detect manual deletions
-    // Skip refresh when app is not visible to save resources
+    // Skip refresh when app is not visible or opening a video
     clipsRefreshInterval = setInterval(async () => {
-      if (videoPath && !document.hidden) {
+      if (videoPath && !isOpening && !document.hidden) {
         await refreshClips();
       }
     }, 3000);
@@ -192,15 +253,27 @@
 <div class="main-layout" data-theme={settings.theme}>
   <div class="video-section">
     <div class="video-wrapper">
-      <VideoPlayer {videoPath} {onPositionChange} settingsOpen={settingsOpen} />
+      <VideoPlayer
+        {videoPath}
+        {streamUrl}
+        {loadId}
+        {isOpening}
+        {probedDuration}
+        {onPositionChange}
+        {settingsOpen}
+      />
     </div>
 
     <div class="controls">
-      <button onclick={openVideo}>Open (O)</button>
-      <button onclick={saveClip} disabled={!videoPath}>
-        Clip ({settings.clip_key.toUpperCase()})
+      <button type="button" onclick={openVideo} disabled={isOpening || isClipping}>
+        {isOpening ? 'Opening...' : 'Open (O)'}
       </button>
-      <button onclick={openSettings}>Settings</button>
+      <button type="button" onclick={saveClip} disabled={!videoPath || isOpening || isClipping}>
+        {isClipping ? 'Clipping...' : `Clip (${settings.clip_key.toUpperCase()})`}
+      </button>
+      <button type="button" onclick={openSettings} disabled={isOpening || isClipping}>
+        Settings
+      </button>
     </div>
 
     {#if videoPath}
@@ -213,18 +286,28 @@
   <div class="clips-section">
     <h2>Saved Clips ({clips.length})</h2>
     {#if clips.length === 0}
-      <p class="placeholder">{videoPath ? 'No clips yet — press C to save one' : 'Open a video to see clips'}</p>
+      <p class="placeholder">
+        {videoPath ? `No clips yet — press ${settings.clip_key.toUpperCase()} to save one` : 'Open a video to see clips'}
+      </p>
     {:else}
       <ul class="clip-list">
-        {#each clips as clip}
+        {#each clips as clip (clip.id)}
+          {@const clipName = clip.clip_path.split(/[\\/]/).pop() ?? clip.clip_path}
           <li class="clip-item">
             <div class="clip-info">
-              <div class="clip-name">{clip.clip_path.split(/[\\/]/).pop()}</div>
+              <div class="clip-name">{clipName}</div>
               <div class="clip-time">
                 {clip.start_time.toFixed(1)}s — {clip.end_time.toFixed(1)}s
               </div>
             </div>
-            <button class="delete-btn" onclick={() => deleteClip(clip)} title="Delete clip">×</button>
+            <button
+              type="button"
+              class="delete-btn"
+              onclick={() => deleteClip(clip)}
+              disabled={deletingIds.has(clip.id)}
+              title="Delete clip"
+              aria-label={`Delete clip ${clipName}`}
+            >×</button>
           </li>
         {/each}
       </ul>
@@ -232,7 +315,13 @@
   </div>
 
   {#if toastMessage}
-    <div class="toast" class:toast-success={toastType === 'success'} class:toast-error={toastType === 'error'}>
+    <div
+      class="toast"
+      class:toast-success={toastType === 'success'}
+      class:toast-error={toastType === 'error'}
+      role="status"
+      aria-live="polite"
+    >
       {toastMessage}
     </div>
   {/if}
@@ -240,13 +329,11 @@
   <SettingsDialog
     bind:open={settingsOpen}
     bind:settings={settings}
+    bind:saveError={settingsSaveError}
     onsave={saveSettings}
     oncancel={() => {
-      try {
-        settings = cloneSettings(savedSettings);
-      } catch {
-        // revert failed, keep current settings
-      }
+      settings = $state.snapshot(savedSettings);
+      settingsSaveError = null;
       settingsOpen = false;
     }}
   />
@@ -257,6 +344,11 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
+    height: 100vh;
+  }
+
+  :global(#app-root) {
+    display: contents;
   }
 
   /* Dark theme (default) */
@@ -410,7 +502,7 @@
     justify-content: center;
   }
 
-  .delete-btn:hover {
+  .delete-btn:hover:not(:disabled) {
     background: var(--danger);
     color: var(--danger-text);
   }
@@ -434,7 +526,7 @@
     padding: 0.75rem 1.5rem;
     border-radius: 6px;
     font-size: 0.9rem;
-    z-index: 1000;
+    z-index: 10050;
     animation: fadeIn 0.2s ease-out;
   }
 

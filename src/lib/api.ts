@@ -1,12 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Clip, ClipResult, Settings } from './types';
+import type { Clip, ClipResult, OpenVideoResponse, Settings } from './types';
 
-export interface OpenVideoResponse {
-  play_path: string;
-  source_path: string;
-  duration: number;
-  converted: boolean;
-}
+export type { OpenVideoResponse };
 
 export const api = {
   openVideo: (path: string) =>
@@ -18,11 +13,11 @@ export const api = {
   getClips: () =>
     invoke<Clip[]>('get_clips'),
 
-  deleteClip: (id: number, clipPath: string) =>
-    invoke<void>('delete_clip', { id, clipPath }),
+  deleteClip: (id: number) =>
+    invoke<void>('delete_clip', { id }),
 
-  startVideoServer: (path: string) =>
-    invoke<string>('start_video_server', { path }),
+  startVideoServer: () =>
+    invoke<string>('start_video_server'),
 
   getSettings: () =>
     invoke<Settings>('get_settings'),

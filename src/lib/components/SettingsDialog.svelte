@@ -1,8 +1,23 @@
 <script lang="ts">
+  import { tick, untrack } from 'svelte';
   import type { Settings } from '$lib/types';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
-  let { open = $bindable(false), settings = $bindable(), onsave, oncancel } = $props();
+  interface Props {
+    open?: boolean;
+    settings: Settings;
+    onsave?: (settings: Settings) => Promise<void> | void;
+    oncancel?: () => void;
+    saveError?: string | null;
+  }
+
+  let {
+    open = $bindable(false),
+    settings = $bindable(),
+    onsave,
+    oncancel,
+    saveError = $bindable<string | null>(null),
+  }: Props = $props();
 
   let isSaving = $state(false);
 
@@ -12,18 +27,22 @@
   let pendingDiscard = $state(false);
 
   // Client-side validation errors
-  let validationErrors = $state<{[key: string]: string}>({});
+  let validationErrors = $state<Record<string, string>>({});
 
   // Snapshot of settings taken when the dialog opens, used to detect unsaved
   // changes and confirm before discarding them on cancel/backdrop/Escape.
   let snapshot = $state<string>('');
+
+  let modalEl = $state<HTMLDivElement | undefined>(undefined);
+  let confirmEl = $state<HTMLDivElement | undefined>(undefined);
+  let wasOpen = false;
 
   function settingsSignature(s: Settings): string {
     return JSON.stringify({
       buffer_before: s.buffer_before,
       buffer_after: s.buffer_after,
       clip_key: s.clip_key,
-      output_dir: s.output_dir,
+      output_dir: s.output_dir ?? '',
       theme: s.theme,
     });
   }
@@ -32,29 +51,64 @@
     return settingsSignature(settings) !== snapshot;
   }
 
-  // Refresh the snapshot whenever the dialog is (re)opened so dirty detection
-  // starts from the current values rather than a stale prior session.
+  // Capture a snapshot only on the false -> true transition of `open` using
+  // untrack() so field edits don't re-run this effect and overwrite snapshot.
   $effect(() => {
-    if (open) {
-      snapshot = settingsSignature(settings);
+    if (open && !wasOpen) {
+      snapshot = untrack(() => settingsSignature(settings));
       pendingDiscard = false;
+      validationErrors = {};
+      saveError = null;
+      tick().then(() => {
+        modalEl?.focus();
+      });
+    } else if (!open && wasOpen) {
+      pendingDiscard = false;
+      validationErrors = {};
     }
+    wasOpen = open;
   });
 
-  function validate(): boolean {
-    const errors: {[key: string]: string} = {};
+  function clearFieldError(field?: string) {
+    if (field && validationErrors[field]) {
+      const { [field]: _, ...rest } = validationErrors;
+      validationErrors = rest;
+    }
+    if (saveError) {
+      saveError = null;
+    }
+  }
 
-    // Buffer validation (must be 0-60 seconds)
-    if (settings.buffer_before < 0 || settings.buffer_before > 60) {
+  function validate(): boolean {
+    const errors: Record<string, string> = {};
+
+    // Buffer validation (must be finite numbers between 0 and 60 seconds)
+    if (
+      typeof settings.buffer_before !== 'number' ||
+      !Number.isFinite(settings.buffer_before) ||
+      settings.buffer_before < 0 ||
+      settings.buffer_before > 60
+    ) {
       errors.buffer_before = 'Must be between 0 and 60 seconds';
     }
-    if (settings.buffer_after < 0 || settings.buffer_after > 60) {
+    if (
+      typeof settings.buffer_after !== 'number' ||
+      !Number.isFinite(settings.buffer_after) ||
+      settings.buffer_after < 0 ||
+      settings.buffer_after > 60
+    ) {
       errors.buffer_after = 'Must be between 0 and 60 seconds';
     }
 
-    // Clip key validation (must be single character)
-    if (!settings.clip_key || settings.clip_key.length !== 1) {
+    // Clip key validation (single Unicode code point, no whitespace/control chars, not 'o'/'O')
+    const clipKey = settings.clip_key ?? '';
+    const chars = [...clipKey];
+    if (chars.length !== 1) {
       errors.clip_key = 'Must be exactly one character';
+    } else if (/[\u0000-\u001f\u007f-\u009f]/.test(clipKey) || /\s/.test(clipKey)) {
+      errors.clip_key = 'Cannot be whitespace or a control character';
+    } else if (clipKey.toLowerCase() === 'o') {
+      errors.clip_key = 'Cannot be "O" (reserved for Open Video shortcut)';
     }
 
     validationErrors = errors;
@@ -64,15 +118,26 @@
   async function save() {
     if (isSaving) return;
 
+    saveError = null;
     if (!validate()) return;
 
     isSaving = true;
     try {
-      await onsave?.(settings);
+      const trimmedOutputDir = settings.output_dir?.trim() ?? '';
+      const payload: Settings = {
+        ...$state.snapshot(settings),
+        output_dir: trimmedOutputDir || null,
+      };
+      await onsave?.(payload);
+      settings.output_dir = payload.output_dir;
       snapshot = settingsSignature(settings);
+      saveError = null;
       open = false;
     } catch (error) {
-      // Don't close dialog on error, let user see the error
+      // Keep dialog open and display error inline
+      if (!saveError) {
+        saveError = error instanceof Error ? error.message : String(error);
+      }
       console.error('Failed to save settings:', error);
     } finally {
       isSaving = false;
@@ -85,6 +150,9 @@
     if (isSaving) return;
     if (hasUnsavedChanges()) {
       pendingDiscard = true;
+      tick().then(() => {
+        confirmEl?.focus();
+      });
     } else {
       doCancel();
     }
@@ -93,6 +161,8 @@
   // Actually discard changes and close.
   function doCancel() {
     pendingDiscard = false;
+    validationErrors = {};
+    saveError = null;
     oncancel?.();
     open = false;
   }
@@ -100,32 +170,73 @@
   // Keep editing — dismiss the discard confirmation.
   function keepEditing() {
     pendingDiscard = false;
+    tick().then(() => {
+      modalEl?.focus();
+    });
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (!open || e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (isSaving) return;
+    if (pendingDiscard) {
+      keepEditing();
+    } else {
+      requestCancel();
+    }
   }
 
   async function selectDirectory() {
-    const selected = await openDialog({
-      directory: true,
-      multiple: false,
-    });
-    if (selected) {
-      settings.output_dir = selected;
+    if (isSaving) return;
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+      });
+      if (typeof selected === 'string') {
+        settings.output_dir = selected;
+        clearFieldError();
+      }
+    } catch (error) {
+      console.error('Failed to open directory picker:', error);
+      saveError = 'Failed to open directory picker: ' + (error instanceof Error ? error.message : String(error));
     }
   }
 
   function resetToDefaults() {
+    if (isSaving) return;
     settings.buffer_before = 5.0;
     settings.buffer_after = 5.0;
     settings.clip_key = 'c';
-    settings.output_dir = undefined;
+    settings.output_dir = null;
     settings.theme = 'dark';
     validationErrors = {};
+    saveError = null;
   }
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} />
+
 {#if open}
-  <div class="modal-backdrop" onclick={requestCancel} onkeydown={(e) => { if (e.key === 'Escape') requestCancel(); }} role="presentation">
-    <div class="modal" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()} role="dialog" tabindex="-1">
-      <h2>Settings</h2>
+  <div
+    class="modal-backdrop"
+    onclick={(e) => {
+      if (e.target === e.currentTarget && !pendingDiscard) {
+        requestCancel();
+      }
+    }}
+    role="presentation"
+  >
+    <div
+      bind:this={modalEl}
+      class="modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-dialog-title"
+      tabindex="-1"
+    >
+      <h2 id="settings-dialog-title">Settings</h2>
 
       <div class="field">
         <label for="buffer-before">Buffer Before (seconds)</label>
@@ -136,6 +247,8 @@
           min="0"
           max="60"
           bind:value={settings.buffer_before}
+          oninput={() => clearFieldError('buffer_before')}
+          disabled={isSaving}
           class:error={validationErrors.buffer_before}
         />
         {#if validationErrors.buffer_before}
@@ -152,6 +265,8 @@
           min="0"
           max="60"
           bind:value={settings.buffer_after}
+          oninput={() => clearFieldError('buffer_after')}
+          disabled={isSaving}
           class:error={validationErrors.buffer_after}
         />
         {#if validationErrors.buffer_after}
@@ -166,6 +281,8 @@
           type="text"
           maxlength="1"
           bind:value={settings.clip_key}
+          oninput={() => clearFieldError('clip_key')}
+          disabled={isSaving}
           class:error={validationErrors.clip_key}
         />
         {#if validationErrors.clip_key}
@@ -180,24 +297,36 @@
             id="output-dir"
             type="text"
             bind:value={settings.output_dir}
+            oninput={() => clearFieldError()}
+            disabled={isSaving}
             placeholder="Leave empty to use video's directory"
           />
-          <button onclick={selectDirectory} class="btn-secondary">Browse</button>
+          <button type="button" onclick={selectDirectory} class="btn-secondary" disabled={isSaving}>
+            Browse
+          </button>
         </div>
       </div>
 
       <div class="field">
         <label for="theme">Theme</label>
-        <select id="theme" bind:value={settings.theme}>
+        <select id="theme" bind:value={settings.theme} onchange={() => clearFieldError()} disabled={isSaving}>
           <option value="dark">Dark</option>
           <option value="light">Light</option>
         </select>
       </div>
 
+      {#if saveError}
+        <div class="save-error" role="alert">
+          {saveError}
+        </div>
+      {/if}
+
       <div class="actions">
-        <button onclick={resetToDefaults} class="btn-secondary">Reset to Defaults</button>
-        <button onclick={requestCancel} disabled={isSaving}>Cancel</button>
-        <button onclick={save} disabled={isSaving}>
+        <button type="button" onclick={resetToDefaults} class="btn-secondary" disabled={isSaving}>
+          Reset to Defaults
+        </button>
+        <button type="button" onclick={requestCancel} disabled={isSaving}>Cancel</button>
+        <button type="button" onclick={save} disabled={isSaving}>
           {isSaving ? 'Saving...' : 'Save'}
         </button>
       </div>
@@ -206,18 +335,27 @@
     {#if pendingDiscard}
       <div
         class="confirm-overlay"
-        onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => e.stopPropagation()}
-        role="alertdialog"
-        aria-modal="true"
-        aria-label="Discard unsaved changes?"
-        tabindex="-1"
+        onclick={(e) => {
+          if (e.target === e.currentTarget) {
+            keepEditing();
+          }
+        }}
+        role="presentation"
       >
-        <p class="confirm-title">Discard unsaved changes?</p>
-        <p class="confirm-body">Your edits to these settings will be lost.</p>
-        <div class="confirm-actions">
-          <button onclick={keepEditing} class="btn-secondary">Keep editing</button>
-          <button onclick={doCancel} class="btn-danger">Discard</button>
+        <div
+          bind:this={confirmEl}
+          class="confirm-card"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="confirm-discard-title"
+          tabindex="-1"
+        >
+          <p id="confirm-discard-title" class="confirm-title">Discard unsaved changes?</p>
+          <p class="confirm-body">Your edits to these settings will be lost.</p>
+          <div class="confirm-actions">
+            <button type="button" onclick={keepEditing} class="btn-secondary">Keep editing</button>
+            <button type="button" onclick={doCancel} class="btn-danger">Discard</button>
+          </div>
         </div>
       </div>
     {/if}
@@ -243,11 +381,17 @@
     padding: 2rem;
     border-radius: 8px;
     min-width: 400px;
+    max-width: 90vw;
+    max-height: 90vh;
+    overflow-y: auto;
+    box-sizing: border-box;
     position: relative;
     z-index: 10000;
+    outline: none;
   }
 
   h2 {
+    margin-top: 0;
     margin-bottom: 1.5rem;
     color: var(--accent);
   }
@@ -284,6 +428,16 @@
     margin-top: 0.25rem;
   }
 
+  .save-error {
+    margin-top: 1rem;
+    padding: 0.75rem 1rem;
+    background: var(--danger);
+    color: var(--danger-text);
+    border-radius: 4px;
+    font-size: 0.9rem;
+    word-break: break-word;
+  }
+
   select {
     cursor: pointer;
   }
@@ -310,8 +464,13 @@
     font-size: 1rem;
   }
 
-  button:hover {
+  button:hover:not(:disabled) {
     background: var(--bg-tertiary);
+  }
+
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .input-group {
@@ -334,7 +493,7 @@
     white-space: nowrap;
   }
 
-  .btn-secondary:hover {
+  .btn-secondary:hover:not(:disabled) {
     background: var(--bg-secondary);
   }
 
@@ -343,23 +502,32 @@
     color: var(--danger-text);
   }
 
-  .btn-danger:hover {
+  .btn-danger:hover:not(:disabled) {
     filter: brightness(1.1);
   }
 
   .confirm-overlay {
-    position: absolute;
+    position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.75);
+    background: rgba(0, 0, 0, 0.55);
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    text-align: center;
-    border-radius: 8px;
     z-index: 10001;
-    padding: 2rem;
+    padding: 1rem;
     box-sizing: border-box;
+  }
+
+  .confirm-card {
+    background: var(--bg-primary);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 1.5rem 2rem;
+    max-width: 360px;
+    width: 100%;
+    text-align: center;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+    outline: none;
   }
 
   .confirm-title {
@@ -378,5 +546,6 @@
   .confirm-actions {
     display: flex;
     gap: 0.5rem;
+    justify-content: center;
   }
 </style>
