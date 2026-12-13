@@ -1,6 +1,6 @@
 {
   "productName": "Jorja Clipper",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "identifier": "com.jorja.clipper",
   "build": {
     "frontendDist": "../dist",
@@ -37,6 +37,11 @@
     ],
     "resources": [
       "binaries/*"
-    ]
+    ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      }
+    }
   }
 }

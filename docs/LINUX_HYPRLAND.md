@@ -78,6 +78,9 @@ check the following on the target Omarchy/Hyprland session:
    output-folder Browse button in Settings, and test both selecting and canceling.
    O and the configured clip hotkey (C by default) should work after returning
    keyboard focus to Jorja; they are not system-wide hotkeys.
+6. Play a video with audio, seek, and adjust volume. The AppImage bundles
+   GStreamer's playback plugins as well as the FFmpeg sidecars. WebKit needs
+   those plugins to create its audio output and decode the video.
 
 Browser viewport tests cover responsive layout and focus behavior. A native
 Linux run is still needed to verify the compositor, display backend, file

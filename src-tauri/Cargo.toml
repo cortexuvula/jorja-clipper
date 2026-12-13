@@ -1,6 +1,6 @@
 [package]
 name = "jorja-clipper"
-version = "0.6.5"
+version = "0.6.6"
 description = "Cross-platform desktop app for instant sports highlight extraction"
 authors = ["Jorja Clipper Contributors"]
 edition = "2021"
