@@ -56,9 +56,11 @@ hyprctl -j monitors
 printenv GDK_SCALE GDK_DPI_SCALE
 ```
 
-AppImage packaging alone does not determine the active display backend. Keep the
-session's backend and scaling choices unless diagnosing a specific issue; the
-app does not force `GDK_BACKEND` or `GDK_SCALE`.
+AppImage launch hooks can also select a display backend. For example, the GTK
+hook bundled in v0.6.5 sets `GDK_BACKEND=x11`, so the main window uses XWayland
+on Hyprland. The desktop's portal chooser can use a different backend from the
+main window. Use the commands above to check the actual session; Jorja does not
+set `GDK_SCALE`.
 
 ## Native verification
 
