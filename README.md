@@ -31,14 +31,15 @@ Download the installer for your platform from the [releases page](https://github
 - **Windows**: `.msi` or `.exe` installer
 - **Linux**: `.AppImage`, `.deb`, or `.rpm` package
 
-FFmpeg is bundled with the app - no additional dependencies required.
+FFmpeg is bundled with the app. The Linux AppImage also includes the GStreamer
+plugins used by WebKit for audio and video playback.
 
 ### For Developers
 
 #### Prerequisites
 
 - Rust (1.74+; current stable recommended)
-- Node.js (20+)
+- Node.js (24; the version used by CI)
 - FFmpeg (for development mode and running Rust tests)
 
 **Install FFmpeg (development only):**
@@ -57,6 +58,19 @@ On Ubuntu/Debian, install the Tauri system dependencies:
 ```bash
 sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev
 ```
+
+AppImage builds also require the playback plugins that will be bundled with the
+application:
+
+```bash
+sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-gl \
+  gstreamer1.0-pulseaudio gstreamer1.0-alsa gstreamer1.0-tools
+```
+
+The FFmpeg sidecars perform clipping and conversion; WebKit uses GStreamer to
+play the resulting files. Both are needed in the AppImage. See
+[Tauri's multimedia packaging guidance](https://v2.tauri.app/distribute/appimage/#multimedia-support-via-gstreamer).
 
 #### Setup
 
@@ -82,6 +96,10 @@ npm run tauri dev
 # Build release packages
 npm run tauri build
 ```
+
+Linux releases run [the AppImage media check](scripts/verify-appimage-media.sh)
+before uploading installers. It checks the extracted bundle's playback plugins
+and decodes an H.264/AAC sample using those plugins.
 
 ## Usage
 
